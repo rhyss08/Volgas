@@ -49,3 +49,4 @@ pc_app/assets/make_icon.py
 
 # Test caches
 .pytest_cache/
+hub_ffb_test/

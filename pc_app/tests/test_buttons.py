@@ -75,7 +75,7 @@ def test_usb_ids_match_the_hub_firmware():
         text = f.read()
     ino = {name: int(value, 16) for name, value in re.findall(r"#define (USB_\w+)\s+(0x[0-9A-Fa-f]+)", text)}
     for name in ("USB_BTN_MAP_GET", "USB_BTN_MAP_SET", "USB_BTN_MAP", "USB_BUTTONS", "USB_WHEEL_INFO",
-                 "USB_WHEEL_STATUS"):
+                 "USB_WHEEL_STATUS", "USB_WB_GET", "USB_WB_SET", "USB_WB_CENTRE", "USB_WB_STATUS"):
         assert ino[name] == getattr(ota, name), name
 
 

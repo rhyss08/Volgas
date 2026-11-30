@@ -45,7 +45,7 @@ import serial.tools.list_ports
 
 from volgas_forza_telemetry import ForzaUDPReader
 from volgas_wheel_ota import (FrameReader, USB_WHEEL_INFO, USB_WHEEL_STATUS, USB_BTN_MAP_GET, USB_BTN_MAP_SET,
-                              USB_BTN_MAP, USB_BUTTONS)
+                              USB_BTN_MAP, USB_BUTTONS, USB_WB_GET, USB_WB_STATUS)
 
 try:
     from volgas_rf2_telemetry import RF2SharedMemoryReader
@@ -101,6 +101,12 @@ HUB_BUTTON_POLL_S = 0.01    # once it's a known hub: how often it's asked (the a
                             # own button pushes can't be relied on: it only sends them while its core thinks the port
                             # is open, which depends on how Windows toggled DTR/RTS when opening it.
 HUB_STATUS_STALE_S = 4.0    # no answer for this long -> not a hub (or the hub is gone)
+HUB_WHEELBASE_POLL_S = 0.02  # once it's a known hub: how often it's asked for the wheelbase (angle for the wheel photo)
+# USB_WB_STATUS: range deg, strength %, damping %, max torque 1/100 Nm, forces on, state, motor on, angle deg,
+# torque Nm, PID state bits, errors (board, axis, motor, encoder, controller)
+HUB_WB_STATUS_FMT = "<HBBHBBBffBiiiii"
+HUB_WB_KEYS = ("range", "strength", "damping", "max_torque_cnm", "enabled", "state", "motor_on", "angle", "torque",
+               "ffb_bits", "board_err", "axis_err", "motor_err", "encoder_err", "controller_err")
 
 
 def find_esp32_port():
@@ -160,6 +166,10 @@ class DashBridge:
         # firmware has reported (an older hub never does). hub_btn_map is the hub's map, raw bit -> button number.
         self.hub_buttons = None
         self.hub_btn_map = None
+        # The wheelbase the hub drives: (time.monotonic(), dict of HUB_WB_KEYS). None until a hub with wheelbase
+        # firmware has answered.
+        self.hub_wheelbase = None
+        self._last_wb_request = -1e9
         self._to_hub = queue.Queue()   # frames for the hub, written by the bridge thread (the port's only user)
         self._pause_req = threading.Event()
         self._paused_ack = threading.Event()
@@ -177,6 +187,9 @@ class DashBridge:
         if now - self._last_status_request >= (HUB_BUTTON_POLL_S if self.is_hub else HUB_STATUS_PERIOD_S):
             self._last_status_request = now
             ser.write(build_frame(USB_WHEEL_INFO, b""))
+        if self.is_hub and now - self._last_wb_request >= HUB_WHEELBASE_POLL_S:
+            self._last_wb_request = now
+            ser.write(build_frame(USB_WB_GET, b""))
         try:
             while True:
                 msg_type, payload = self._to_hub.get_nowait()
@@ -205,6 +218,9 @@ class DashBridge:
             self.hub_buttons = (now, raw, mapped)
         elif msg_type == USB_BTN_MAP and len(payload) == 32:
             self.hub_btn_map = list(payload)
+        elif msg_type == USB_WB_STATUS and len(payload) >= struct.calcsize(HUB_WB_STATUS_FMT):
+            values = struct.unpack_from(HUB_WB_STATUS_FMT, payload)
+            self.hub_wheelbase = (now, dict(zip(HUB_WB_KEYS, values)))
 
     def pause(self, timeout=5.0):
         """Let go of the serial port (e.g. for a wheel firmware update).

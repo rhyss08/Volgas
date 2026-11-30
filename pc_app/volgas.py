@@ -106,6 +106,12 @@ except Exception:
     logging.getLogger("volgas").exception("FFBeast support unavailable - the wheelbase is disabled")
     FFBEAST_AVAILABLE = False
 
+import volgas_hub_wheelbase
+
+# A wheelbase can be either an FFBeast board on its own USB, or the ODESC the hub drives (reached through the dash
+# bridge's connection to the hub); the wheelbase worker uses whichever is there (user, 2026-11-30: keep both).
+WHEELBASE_AVAILABLE = FFBEAST_AVAILABLE or DASH_BRIDGE_AVAILABLE
+
 
 # Bump on every GitHub Release (tag vX.Y.Z) - the in-app updater will compare
 # this against the latest release's tag.
@@ -875,6 +881,7 @@ class VolgasApp:
         # (_add_wb_slider_row / _add_wb_switch_row), kept in step by _on_wb_settings.
         self.wb_field_vars = {}
         self.wb_connected = False
+        self._wb_kind = None   # "ffbeast" or "hub" while connected (see _wb_worker_loop)
 
         # The last values read from (or written to) the wheelbase, kept in
         # volgas_settings.json ("wheelbase": {field: value}) so the page shows
@@ -896,7 +903,7 @@ class VolgasApp:
         # Layout: the title bar across the top (row 0), a navigation rail
         # down the left and the current page beside it (row 1). Pages are
         # device-centred, Home first - see _build_home_tab.
-        self._show_wheelbase = bool(self._wb_settings.get("show_wheelbase", FFBEAST_AVAILABLE))
+        self._show_wheelbase = bool(self._wb_settings.get("show_wheelbase", WHEELBASE_AVAILABLE))
         self.root.rowconfigure(1, weight=1)
         self.root.columnconfigure(1, weight=1)
         content = tk.Frame(self.root, bg=MAIN_BG)
@@ -975,9 +982,9 @@ class VolgasApp:
             self._bridge_thread.start()
         self._wb_stop = threading.Event()
         self._wb_thread = None
-        if FFBEAST_AVAILABLE:
-            # Owns the wheelbase's HID handle for the app's whole lifetime;
-            # _on_close stops it.
+        if WHEELBASE_AVAILABLE:
+            # Owns the wheelbase (an FFBeast board's HID handle, or the hub's
+            # wheelbase) for the app's whole lifetime; _on_close stops it.
             self._wb_thread = threading.Thread(target=self._wb_worker_loop, name="wheelbase", daemon=True)
             self._wb_thread.start()
         self._wb_poll()
@@ -1028,7 +1035,7 @@ class VolgasApp:
         # report (see _apply_title_pills).
         self._title_pills = {key: ui.StatusPill(pills, "idle", devs.DEVICE_NAMES[key], bg=T.SURFACE_RAIL)
                              for key in ("dash", "hub", "pedals")}
-        if FFBEAST_AVAILABLE:
+        if WHEELBASE_AVAILABLE:
             self._title_pills["wheelbase"] = ui.StatusPill(pills, "idle", "Wheelbase", bg=T.SURFACE_RAIL)
         self._title_pills_shown = None
         self._game_pill.pack(side="right", padx=(T.SPACE_2, 0))
@@ -2290,28 +2297,33 @@ class VolgasApp:
                                           command=lambda: self._wb_send_command(("save_and_reboot",)))
         self._wb_save_btn.pack(side="right")
 
-        effect_keys, hardware_keys = list(WB_EFFECT_KEYS), list(WB_HARDWARE_KEYS)
-        switches = {"ForceEnabled": ("FORCES", 1), "IntegratedSpringStrength": ("INTEGRATED SPRING",
-                                                                                 INTEGRATED_SPRING_ON_PCT)}
-        # One name column wide enough for the longest name, so every bar
-        # starts at the same x.
-        names = [_wb_display_name(k).upper() for k in effect_keys + hardware_keys] + [s[0] for s in switches.values()]
-        name_w = max(tkfont.Font(font=WB_NAME_FONT).measure(n) for n in names) + px(24)
-
-        # One card, one list: the Forces switch, the effect settings, the
+        # Two settings cards, one per kind of wheelbase (_set_wb_kind shows
+        # the one connected). Rows: ("switch", field, label, on value) or
+        # ("slider", field, label or None for the field's own name).
+        # FFBeast: one list with the Forces switch, the effect settings, the
         # Integrated Spring switch, then the hardware settings, with no
         # section headings (user, 2026-10-23).
-        rows = ([("switch", "ForceEnabled")] + [("slider", k) for k in effect_keys]
-                + [("switch", "IntegratedSpringStrength")] + [("slider", k) for k in hardware_keys])
+        ffbeast_rows = ([("switch", "ForceEnabled", "FORCES", 1)] + [("slider", k, None) for k in WB_EFFECT_KEYS]
+                        + [("switch", "IntegratedSpringStrength", "INTEGRATED SPRING", INTEGRATED_SPRING_ON_PCT)]
+                        + [("slider", k, None) for k in WB_HARDWARE_KEYS])
+        # The hub's wheelbase (volgas_hub_wheelbase): FFBeast's field names, its own labels.
+        hub_rows = [("switch", "ForceEnabled", "FORCES", 1), ("slider", "MotionRange", "STEERING RANGE"),
+                    ("slider", "TotalEffectStrength", "STRENGTH"), ("slider", "StaticDampeningStrength", "DAMPING"),
+                    ("slider", "PowerLimit", "MAX TORQUE")]
         # A copy of the Main tab's wheel card at the top, centred, filling all
         # the height the settings card below doesn't need. The settings card
         # is packed first (from the bottom) so if the window is short it's the
         # wheel card that gives up height, never the settings. Small
         # requested sizes so this tab doesn't raise the window's minimum size.
-        card = self._make_flat_card(parent, px(520), WB_ROWS_TOP + len(rows) * WB_ROW_H + CARD_PAD)
-        card.pack(side="bottom", fill="x", padx=px(20), pady=(0, px(20)))
+        self._wb_cards = {"ffbeast": self._build_wb_settings_card(parent, ffbeast_rows),
+                          "hub": self._build_wb_settings_card(parent, hub_rows)}
+        shown = self._wb_kind or "hub"
+        self._wb_cards[shown].pack(side="bottom", fill="x", padx=px(20), pady=(0, px(20)))
+        if shown != "ffbeast":
+            self._wb_save_btn.pack_forget()
         wheel_card = self._build_wheel_card(parent, 200, 160)  # 100% sizes
         wheel_card.pack(side="top", fill="y", expand=True, pady=(0, px(12)))
+        self._wb_wheel_card = wheel_card
 
         # Width follows height in the Main tab card's 600x480 proportions, so
         # the wheel fills its card the same way instead of sitting in a
@@ -2323,18 +2335,27 @@ class VolgasApp:
                 wheel_card.configure(width=want)
 
         wheel_card.bind("<Configure>", keep_proportions, add="+")
-        for i, (kind, key) in enumerate(rows):
-            if kind == "switch":
-                label, on_value = switches[key]
-                self._add_wb_switch_row(card, WB_ROWS_TOP + i * WB_ROW_H, name_w, key, label, on_value)
-            else:
-                self._add_wb_slider_row(card, WB_ROWS_TOP + i * WB_ROW_H, key, name_w)
+        self._update_wb_status()
 
+    def _build_wb_settings_card(self, parent, rows):
+        """A flat card with one row per setting (see _build_wheelbase_tab for
+        the row tuples), not packed."""
+        # One name column wide enough for the longest name, so every bar
+        # starts at the same x.
+        labels = [row[2] or _wb_display_name(row[1]).upper() for row in rows]
+        name_w = max(tkfont.Font(font=WB_NAME_FONT).measure(n) for n in labels) + px(24)
+        card = self._make_flat_card(parent, px(520), WB_ROWS_TOP + len(rows) * WB_ROW_H + CARD_PAD)
+        for i, row in enumerate(rows):
+            top = WB_ROWS_TOP + i * WB_ROW_H
+            if row[0] == "switch":
+                self._add_wb_switch_row(card, top, name_w, row[1], row[2], row[3])
+            else:
+                self._add_wb_slider_row(card, top, row[1], name_w, label=row[2])
         # Tk on Windows sends <MouseWheel> / key presses to the focused widget,
         # not the one under the pointer - so the card takes focus on hover and
         # its rows' wheel / arrow-key nudges work.
         card.bind("<Enter>", lambda _e: card.focus_set(), add="+")
-        self._update_wb_status()
+        return card
 
     def _build_wheel_tab(self, parent):
         """The Wheel page: the wheel with its buttons lit as they're pressed
@@ -2735,7 +2756,13 @@ class VolgasApp:
             value = value_var.get()
             if bounds and not bounds[0] <= value <= bounds[1]:
                 bounds[0], bounds[1] = min(bounds[0], value), max(bounds[1], value)
-            card.itemconfig(value_id, text=dict(choices).get(value, str(value)) if choices else f"{value}{unit}")
+            if choices:
+                text = dict(choices).get(value, str(value))
+            elif name == "PowerLimit" and self._wb_kind == "hub":
+                text = f"{volgas_hub_wheelbase.power_limit_nm(value):.1f} Nm"
+            else:
+                text = f"{value}{unit}"
+            card.itemconfig(value_id, text=text)
             card.delete(tag)
             x0, x1 = bar_x()
             if x1 - x0 <= 2 * pad + 2 * r:
@@ -3002,39 +3029,51 @@ class VolgasApp:
     def _update_wb_status(self):
         if not hasattr(self, "wb_status_label"):
             return
-        if not FFBEAST_AVAILABLE:
+        if not WHEELBASE_AVAILABLE:
             text, color = "Wheelbase support couldn't load - see the log", T.STATUS_ERROR
         elif not self.wb_connected:
             text, color = "Looking for the wheelbase...", T.TEXT_SECONDARY
+        elif self._wb_kind == "hub":
+            text, color = "Connected through the hub - changes are saved on the hub", T.STATUS_OK
         else:
             text, color = "Connected - showing the wheelbase's own settings", T.STATUS_OK
         self.wb_status_label.config(text=text, fg=color)
         self._wb_save_btn.set_enabled(self.wb_connected)
 
     def _wb_worker_loop(self):
-        """Owns the hid.device for the app's whole lifetime - hidapi handles
-        aren't meant to be shared between threads - so the UI's commands
+        """Owns the wheelbase for the app's whole lifetime - an FFBeast
+        board's hid.device (hidapi handles aren't meant to be shared between
+        threads) or, when there's none, the hub's wheelbase
+        (volgas_hub_wheelbase, same interface) - so the UI's commands
         (wb_cmd_queue) and the live position stream both go through here.
         Results go back to the UI thread through wb_status_queue."""
-        wb = volgas_ffbeast_api.FFBeastWheel()
+        candidates = []
+        if FFBEAST_AVAILABLE:
+            candidates.append(("ffbeast", volgas_ffbeast_api.FFBeastWheel()))
+        if self._dash_bridge is not None:
+            candidates.append(("hub", volgas_hub_wheelbase.HubWheelbase(self._dash_bridge)))
         stop = self._wb_stop
+        wb = None
         while not stop.is_set():
-            if not wb.connected:
-                try:
-                    if not wb.connect():
-                        stop.wait(1.0)
-                        continue
-                    settings = {**wb.read_effect_settings(), **wb.read_hardware_settings()}
-                except Exception as e:
-                    wb.close()
-                    log.info("wheelbase not ready: %s", e)
+            if wb is None or not wb.connected:
+                wb = None
+                for kind, candidate in candidates:
+                    try:
+                        if candidate.connect():
+                            settings = {**candidate.read_effect_settings(), **candidate.read_hardware_settings()}
+                            wb = candidate
+                            break
+                    except Exception as e:
+                        candidate.close()
+                        log.info("wheelbase (%s) not ready: %s", kind, e)
+                if wb is None:
                     stop.wait(1.0)
                     continue
-                log.info("wheelbase connected: %s", settings)
+                log.info("wheelbase connected (%s): %s", kind, settings)
                 # Anything queued while disconnected was meant for the old
                 # connection's state.
                 self._drain(self.wb_cmd_queue)
-                self.wb_status_queue.put(("connected", settings))
+                self.wb_status_queue.put(("connected", settings, kind))
             try:
                 while True:
                     try:
@@ -3052,7 +3091,8 @@ class VolgasApp:
                 wb.close()
                 self.wb_status_queue.put(("disconnected", str(e)))
                 stop.wait(1.0)
-        wb.close()
+        for _kind, candidate in candidates:
+            candidate.close()
 
     @staticmethod
     def _drain(q):
@@ -3097,13 +3137,15 @@ class VolgasApp:
                     latest_state = msg[1]
                 elif kind == "connected":
                     self.wb_connected = True
+                    self._set_wb_kind(msg[2])
                     self._adopt_wb_settings(msg[1])
                     changed = True
                 elif kind == "settings":
                     self._adopt_wb_settings(msg[1])
                 elif kind == "rejected":
+                    why = "" if self._wb_kind == "hub" else " FFBeast's free mode may lock this setting."
                     self._notify(f"The wheelbase didn't accept the change to {_wb_display_name(msg[1])} and kept "
-                                 "its own value. FFBeast's free mode may lock this setting.", "warn")
+                                 f"its own value.{why}", "warn")
                 elif kind == "saved":
                     changed = True
                     self._notify("Saved to the wheelbase. It restarts and reconnects in a few seconds.", "info")
@@ -3116,10 +3158,28 @@ class VolgasApp:
         if changed:
             self._update_wb_status()
         if latest_state is not None:
-            self._wb_fw = "{ReleaseMajor}.{ReleaseMinor}.{ReleasePatch}".format(**latest_state)
+            if "ReleaseMajor" in latest_state:   # FFBeast reports its firmware; the hub's is on the hub's own card
+                self._wb_fw = "{ReleaseMajor}.{ReleaseMinor}.{ReleasePatch}".format(**latest_state)
             self._update_main_wheel(latest_state["Position"])
         if not self._closing:
             self.root.after(8, self._wb_poll)
+
+    def _set_wb_kind(self, kind):
+        """Show the Wheelbase page's rows for this kind of wheelbase and let
+        the rows that format differently (Power in Nm on the hub) redraw."""
+        if kind == self._wb_kind:
+            return
+        self._wb_kind = kind
+        cards = getattr(self, "_wb_cards", None)
+        if cards:
+            for name, card in cards.items():
+                card.pack_forget()
+            cards[kind].pack(side="bottom", fill="x", padx=px(20), pady=(0, px(20)), before=self._wb_wheel_card)
+            self._wb_save_btn.pack_forget()
+            if kind == "ffbeast":
+                self._wb_save_btn.pack(side="right")
+        for var in self.wb_field_vars.get("PowerLimit", ()):
+            var.set(var.get())   # redraw with the right unit
 
     def _adopt_wb_settings(self, settings):
         """Show the board's own values and remember the ones Volgas displays."""
@@ -3262,7 +3322,7 @@ class VolgasApp:
             states["hub"] = ("idle", "Hub not found", False)
             states["dash"] = ("ok", "Dash connected", True)
 
-        if FFBEAST_AVAILABLE:
+        if WHEELBASE_AVAILABLE:
             states["wheelbase"] = (("ok", "Wheelbase connected", True) if self.wb_connected
                                    else ("idle", "Wheelbase not found", False))
         return states

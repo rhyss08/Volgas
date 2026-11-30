@@ -32,6 +32,9 @@ USB_WHEEL_INFO, USB_OTA_ACK, USB_WHEEL_STATUS = 0x44, 0x50, 0x51
 # the state after its button map, and stores a map set from Volgas.
 USB_BTN_MAP_GET, USB_BTN_MAP_SET = 0x45, 0x46    # PC -> hub
 USB_BTN_MAP, USB_BUTTONS = 0x52, 0x53            # hub -> PC
+# Wheelbase (hub_s3.ino): settings, Set Centre and live state of the ODESC wheelbase the hub drives.
+USB_WB_GET, USB_WB_SET, USB_WB_CENTRE = 0x47, 0x48, 0x49   # PC -> hub
+USB_WB_STATUS = 0x54                                        # hub -> PC
 CHUNK = 200
 
 OTA_OK, OTA_DRIVING, OTA_BEGIN_FAILED, OTA_WRITE_FAILED, OTA_VERIFY_FAILED, OTA_NOT_STARTED, OTA_DONE = range(7)

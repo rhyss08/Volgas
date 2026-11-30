@@ -4,8 +4,9 @@
 #include <Preferences.h>
 #include "USB.h"
 #include "USBCDC.h"
-#include "USBHIDGamepad.h"
 #include "volgas_link.h"
+#include "wheel_hid.h"
+#include "wheelbase.h"
 
 // ==========================================
 //   ESP32-S3 HUB (N16R8 DevKitC-1, 2026-11-13)
@@ -28,8 +29,12 @@
 //     turns each into one LINK_OTA_* packet and passes the wheel's answer
 //     back. The PC (pc_app/volgas_wheel_ota.py) drives the transfer and the
 //     retries; the hub keeps no update state.
-// Pedals (UART), FFB (CAN to the ODESC) and the 64-button wheel descriptor
-// come later.
+//   - Wheelbase (wheelbase.h): drives the ODESC over UART, calibrates its
+//     encoder once after it powers up, then holds closed-loop torque control.
+//     The wheel's angle is the game controller's X axis (wheel_hid.h).
+//   - Force feedback (ffb.h): games' HID PID effects become motor torque;
+//     the motor only runs while an effect plays or the wheel is past the lock.
+// Pedals (UART) come later.
 //
 // USB: use the board's native USB-C port (labelled USB / OTG), not the one
 // on the USB-to-serial chip (COM / UART). CDC is composited explicitly, the
@@ -38,7 +43,7 @@
 // this board is the other USB-C port: Volgas holds the native port and
 // never reads it, so printing there could stall the loop.
 
-USBHIDGamepad Gamepad;
+WheelHID Wheel;
 USBCDC USBSerial;
 
 const uint8_t BROADCAST[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
@@ -67,6 +72,13 @@ QueueHandle_t rxQueue;
 #define USB_WHEEL_STATUS 0x51  // hub -> PC: uint8 linked, uint8 model, uint16 fw, uint8 buttons, int8 rssi, uint32 raw, uint32 mapped
 #define USB_BTN_MAP   0x52   // hub -> PC: uint8 map[32] (the map in effect)
 #define USB_BUTTONS   0x53   // hub -> PC: uint32 raw, uint32 mapped; sent on every change
+#define USB_WB_GET    0x47   // PC -> hub: asks for USB_WB_STATUS
+#define USB_WB_SET    0x48   // PC -> hub: uint16 range deg, uint8 strength %, uint8 damping %, uint16 max torque 1/100 Nm,
+                             //            uint8 forces on; stored, then answered with USB_WB_STATUS
+#define USB_WB_CENTRE 0x49   // PC -> hub: the wheel's position now is straight ahead; answered with USB_WB_STATUS
+#define USB_WB_STATUS 0x54   // hub -> PC (38 bytes): the settings as above, uint8 state (0 searching, 1 calibrating, 2 running,
+                             //            3 fault), uint8 motor on, float angle deg, float torque Nm, uint8 PID state
+                             //            bits, int32 errors: board, axis, motor, encoder, controller
 
 uint8_t wheelMac[6];
 bool wheelKnown = false;
@@ -142,6 +154,8 @@ void learnWheel(const uint8_t* mac) {
   lastWheelMs = millis();
 }
 
+uint32_t cdcBytesIn = 0, cdcFramesIn = 0, cdcFramesOut = 0, cdcShortWrites = 0;   // debug counters
+
 void usbSendFrame(uint8_t type, const uint8_t* payload, uint8_t len) {
   uint8_t frame[4 + 255 + 1];
   frame[0] = USB_SYNC0;
@@ -154,7 +168,9 @@ void usbSendFrame(uint8_t type, const uint8_t* payload, uint8_t len) {
     sum += payload[i];
   }
   frame[4 + len] = sum;
-  USBSerial.write(frame, 5 + len);
+  size_t n = USBSerial.write(frame, 5 + len);
+  cdcFramesOut++;
+  if (n != 5u + len) cdcShortWrites++;
 }
 
 void handlePacket(const RxPacket& p) {
@@ -189,6 +205,28 @@ void flushDash() {
   pendingDash.h = linkHeader(LINK_DASH);
   sendToWheel(&pendingDash, sizeof(LinkHeader) + 1 + pendingDash.len);
   pendingDash.len = 0;
+}
+
+void sendWheelbaseStatus() {
+  WheelSettings s = cfg::get();
+  wb::Status b = wb::status();
+  uint8_t p[38];
+  float angle = STEERING_DIRECTION * b.pos * 360;
+  float torque = STEERING_DIRECTION * b.torque;
+  int32_t errs[5] = {(int32_t)b.boardErr, (int32_t)b.axisErr, (int32_t)b.motorErr, (int32_t)b.encoderErr,
+                     (int32_t)b.controllerErr};
+  memcpy(p, &s.rangeDeg, 2);
+  p[2] = s.strength;
+  p[3] = s.damping;
+  memcpy(p + 4, &s.maxTorqueCNm, 2);
+  p[6] = s.enabled;
+  p[7] = b.state;
+  p[8] = b.armed;
+  memcpy(p + 9, &angle, 4);
+  memcpy(p + 13, &torque, 4);
+  p[17] = ffb::stateBits();
+  memcpy(p + 18, errs, sizeof(errs));
+  usbSendFrame(USB_WB_STATUS, p, sizeof(p));
 }
 
 void handleUsbFrame(uint8_t type, const uint8_t* payload, uint8_t len) {
@@ -231,6 +269,20 @@ void handleUsbFrame(uint8_t type, const uint8_t* payload, uint8_t len) {
     memcpy(s + 6, &rawButtons, 4);
     memcpy(s + 10, &wheelButtons, 4);
     usbSendFrame(USB_WHEEL_STATUS, s, sizeof(s));
+  } else if (type == USB_WB_SET && len >= 7) {
+    WheelSettings s;
+    memcpy(&s.rangeDeg, payload, 2);
+    s.strength = payload[2];
+    s.damping = payload[3];
+    memcpy(&s.maxTorqueCNm, payload + 4, 2);
+    s.enabled = payload[6];
+    cfg::set(s, &prefs);
+    sendWheelbaseStatus();
+  } else if (type == USB_WB_CENTRE) {
+    cfg::setCentre(wb::status().rawPos);
+    sendWheelbaseStatus();
+  } else if (type == USB_WB_GET) {
+    sendWheelbaseStatus();
   } else if (type == USB_BTN_MAP_GET) {
     usbSendFrame(USB_BTN_MAP, btnMap, sizeof(btnMap));
   } else if (type == USB_BTN_MAP_SET) {
@@ -250,6 +302,7 @@ void pollUsb() {
   if (state != WAIT_SYNC0 && millis() - lastByteMs > 100) state = WAIT_SYNC0;
   while (USBSerial.available()) {
     uint8_t b = USBSerial.read();
+    cdcBytesIn++;
     lastByteMs = millis();
     switch (state) {
       case WAIT_SYNC0: if (b == USB_SYNC0) state = WAIT_SYNC1; break;
@@ -264,7 +317,10 @@ void pollUsb() {
         if (idx >= len) state = READ_CHECKSUM;
         break;
       case READ_CHECKSUM:
-        if (b == sum) handleUsbFrame(type, payload, len);
+        if (b == sum) {
+          cdcFramesIn++;
+          handleUsbFrame(type, payload, len);
+        }
         state = WAIT_SYNC0;
         break;
     }
@@ -283,11 +339,13 @@ void setup() {
   esp_now_register_recv_cb(onReceive);
   prefs.begin("volgas", false);
   loadButtonMap();
+  cfg::load(prefs);
   Serial.printf("hub %s on channel %d\n", WiFi.macAddress().c_str(), LINK_CHANNEL);
 
   USB.manufacturerName("Sim Rig");
-  USB.productName("Volgas Hub");
-  Gamepad.begin();
+  USB.productName("Volgas VG15");
+  Wheel.begin();
+  wb::begin();
   USBSerial.begin(115200);
   USBSerial.enableReboot(true);   // 1200 bps touch -> bootloader, for arduino-cli UploadMode=cdc
   USB.begin();
@@ -303,11 +361,28 @@ void loop() {
   if (!wheelLinked) rawButtons = 0;   // never leave a button held on a lost link
   wheelButtons = mapButtons(rawButtons);
 
-  static uint32_t sentButtons = 0xFFFFFFFF;
-  if (wheelButtons != sentButtons) {
-    Gamepad.send(0, 0, 0, 0, 0, 0, HAT_CENTER, wheelButtons);
-    sentButtons = wheelButtons;
+  wb::Status base = wb::status();
+  int16_t steer = 0;
+  if (base.state == wb::RUNNING) {
+    float x = STEERING_DIRECTION * base.pos / (cfg::get().rangeDeg / 720.0f) * 32767.0f;
+    steer = (int16_t)constrain(x, -32767.0f, 32767.0f);
   }
+  static uint32_t sentButtons = 0xFFFFFFFF;
+  static int16_t sentSteer = 0;
+  static unsigned long sentMs = 0;
+  static uint32_t loops = 0, hidSends = 0, hidFails = 0;
+  loops++;
+  if (wheelButtons != sentButtons || steer != sentSteer) {
+    if (Wheel.send(wheelButtons, steer)) {
+      sentButtons = wheelButtons;
+      sentSteer = steer;
+      sentMs = now;
+      hidSends++;
+    } else {
+      hidFails++;
+    }
+  }
+  if (ffb::takeStateDirty()) Wheel.sendState(ffb::stateBits());
 
   // Tell Volgas about every change (it also gets the state in each wheel
   // status). Only while it has the port open: writing to a closed CDC port
@@ -340,6 +415,20 @@ void loop() {
     Serial.printf("wheel %s  rssi %d dBm  in %lu  out %lu  send errors %lu  buttons %08lX\n",
                   wheelLinked ? "linked" : "lost", lastRssi, (unsigned long)packetsIn, (unsigned long)packetsOut,
                   (unsigned long)sendErrors, (unsigned long)wheelButtons);
+    Serial.printf("wheelbase state %d%s  pos %.3f turns  steer %d  torque %.3f Nm  ffb %02X  cycles %lu  failed reads %lu\n",
+                  base.state, base.armed ? " armed" : "", base.pos, steer, base.torque, ffb::stateBits(),
+                  (unsigned long)base.cycles, (unsigned long)base.failedReads);
+    if (base.armed)
+      Serial.printf("motor: max torque %.2f Nm -> limit asked %.1f A, ODESC limit %.1f A, Iq asked %.2f A, measured %.2f A, vbus %.2f V\n",
+                    cfg::maxTorqueNm(), cfg::currentLimitA(), base.currentLimit, base.iqSetpoint, base.iqMeasured,
+                    base.vbus);
+    Serial.printf("hub loop %lu/2s  steering reports sent %lu  failed %lu\n", (unsigned long)loops,
+                  (unsigned long)hidSends, (unsigned long)hidFails);
+    Serial.printf("usb serial: in %lu bytes / %lu frames, out %lu frames (%lu short), write room %d, open %d\n",
+                  (unsigned long)cdcBytesIn, (unsigned long)cdcFramesIn, (unsigned long)cdcFramesOut,
+                  (unsigned long)cdcShortWrites, USBSerial.availableForWrite(), (int)(bool)USBSerial);
+    cdcBytesIn = cdcFramesIn = cdcFramesOut = cdcShortWrites = 0;
+    loops = hidSends = hidFails = 0;
     packetsIn = packetsOut = sendErrors = 0;
     lastReportMs = now;
   }
