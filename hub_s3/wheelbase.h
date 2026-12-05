@@ -46,6 +46,7 @@ struct Status {
   long boardErr = 0, axisErr = 0, motorErr = 0, encoderErr = 0, controllerErr = 0;   // boardErr: not on CAN
   uint32_t cycles = 0, failedReads = 0;
   float currentLimit = 0, iqSetpoint = 0, iqMeasured = 0, vbus = 0;   // read once a second while the motor is on
+  uint16_t odescFw = 0;                   // our ODESC firmware's version (major << 8 | minor), 0 = not reported
   float fetTemp = NAN, motorTemp = NAN;   // degC, once a second while running; NaN = unknown (older ODESC firmware
                                           // without our Get_Temperature 0x1E, or no motor thermistor fitted)
   uint32_t canFrames = 0, canBusOffs = 0;
@@ -69,6 +70,7 @@ enum : uint32_t {
   CAN_ENCODER_ESTIMATES = 0x09, CAN_SET_INPUT_TORQUE = 0x0E, CAN_SET_LIMITS = 0x0F, CAN_GET_IQ = 0x14,
   CAN_GET_VBUS = 0x17, CAN_CLEAR_ERRORS = 0x18, CAN_GET_CONTROLLER_ERROR = 0x1D,
   CAN_GET_TEMPERATURE = 0x1E,   // ours: odesc_bootloader ODrive patch (can_simple.cpp), float FET, float motor degC
+  CAN_GET_VERSION = 0x1F,       // ours: uint16 ODESC firmware version
 };
 enum : uint8_t { AXIS_IDLE = 1, AXIS_ENCODER_OFFSET_CALIBRATION = 7, AXIS_CLOSED_LOOP = 8 };
 
@@ -124,6 +126,7 @@ static void canPoll() {
       case CAN_GET_IQ: st.iqSetpoint = a; st.iqMeasured = b; break;
       case CAN_GET_VBUS: st.vbus = a; break;
       case CAN_GET_TEMPERATURE: st.fetTemp = a; st.motorTemp = b; break;
+      case CAN_GET_VERSION: st.odescFw = m.data[0] | (m.data[1] << 8); break;
     }
     portEXIT_CRITICAL(&lock);
   }
@@ -389,7 +392,10 @@ static void task(void*) {
           canSend(CAN_GET_IQ);
           canSend(CAN_GET_VBUS);
         }
-        if (cycles % 1000 == 750) canSend(CAN_GET_TEMPERATURE);
+        if (cycles % 1000 == 750) {
+          canSend(CAN_GET_TEMPERATURE);
+          canSend(CAN_GET_VERSION);
+        }
         if (millis() - runningSinceMs > 60000) retries = 0;
         break;
       }
@@ -542,6 +548,17 @@ inline void abortUpdate() {
 }
 
 }  // namespace upd
+
+// The hub updating its own firmware (hub_ota.h): motor off and the wheelbase task idle meanwhile - flash writes
+// stall the force loop. resumeAfterUpdate() if the update fails; a finished one restarts the hub anyway.
+inline void holdForUpdate() {
+  paused = true;
+  vTaskDelay(pdMS_TO_TICKS(30));   // let the wheelbase task notice
+  uint32_t idle = 1;               // AXIS_STATE_IDLE
+  canSend(CAN_SET_STATE, &idle, 4);
+}
+
+inline void resumeAfterUpdate() { paused = false; }
 
 // The worst cases since the last call (for the hub log), then reset.
 inline Status takeDiag() {

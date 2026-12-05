@@ -107,6 +107,8 @@ except Exception:
     FFBEAST_AVAILABLE = False
 
 import volgas_hub_wheelbase
+import volgas_hub_update
+import volgas_odesc_update
 
 # A wheelbase can be either an FFBeast board on its own USB, or the ODESC the hub drives (reached through the dash
 # bridge's connection to the hub); the wheelbase worker uses whichever is there (user, 2026-11-30: keep both).
@@ -115,7 +117,7 @@ WHEELBASE_AVAILABLE = FFBEAST_AVAILABLE or DASH_BRIDGE_AVAILABLE
 
 # Bump on every GitHub Release (tag vX.Y.Z) - the in-app updater will compare
 # this against the latest release's tag.
-VOLGAS_VERSION = "0.3.4"
+VOLGAS_VERSION = "0.4.0"
 
 # In-app updates come from this repo's GitHub Releases: each release carries
 # Volgas.exe plus Volgas.exe.sha256 ("<hash>  Volgas.exe"). See the Settings
@@ -3511,8 +3513,13 @@ class VolgasApp:
         bridge = self._dash_bridge
         if bridge is not None and bridge.is_hub and bridge.hub_status[1]["linked"]:
             versions["dash"] = devs.format_wheel_version(bridge.hub_status[1]["fw"])
+        if bridge is not None and bridge.is_hub:
+            versions["hub"] = devs.format_wheel_version(bridge.hub_status[1].get("hub_fw"))
         if self.wb_connected:
             versions["wheelbase"] = self._wb_fw
+            wb = bridge.hub_wheelbase if bridge is not None else None
+            if self._wb_kind == "hub" and wb is not None:
+                versions["wheelbase"] = devs.format_wheel_version(wb[1].get("odesc_fw"))
         if self.ser is not None:   # connected: a version if it reports one, else "older than 1.0"
             info = self.pedal_info
             versions["pedals"] = devs.format_wheel_version(info["fw"]) if info else devs.UNVERSIONED
@@ -3609,8 +3616,9 @@ class VolgasApp:
                     self._dev_update_busy, self._dev_updating = False, None
                     self._dev_text.pop(msg[1], None)
                     old = devs.format_wheel_version(msg[2]) or "an older version"
-                    self._notify(f"{devs.DEVICE_NAMES[msg[1]]} updated: firmware {old} to "
-                                 f"{devs.format_wheel_version(msg[3])}." + (msg[4] or ""), "info")
+                    new = devs.format_wheel_version(msg[3]) or "the new version"
+                    self._notify(f"{devs.DEVICE_NAMES[msg[1]]} updated: firmware {old} to {new}." + (msg[4] or ""),
+                                 "info")
                 elif kind == "failed":     # (failed, device, text)
                     self._dev_update_busy, self._dev_updating = False, None
                     self._dev_text.pop(msg[1], None)
@@ -3650,6 +3658,10 @@ class VolgasApp:
             return
         if key == "pedals":
             self._start_pedal_update(f"firmware {entry['version']}", entry=entry)
+        elif key == "hub":
+            self._start_hub_update(f"firmware {entry['version']}", entry=entry)
+        elif key == "wheelbase":
+            self._start_wheelbase_update(f"firmware {entry['version']}", entry=entry)
         else:
             self._start_dash_update(f"firmware {entry['version']}", entry=entry)
 
@@ -3735,6 +3747,79 @@ class VolgasApp:
                 self._dev_queue.put(("failed", "dash", str(e)))
 
         threading.Thread(target=work, daemon=True, name="dash-update").start()
+
+    def _run_hub_port_update(self, key, name, entry, run):
+        """Download `entry`, let the dash bridge go of the hub's port, run(data, port, progress) and report.
+        run returns (old, new) raw versions and the extra text for the notice."""
+        bridge = self._dash_bridge
+        self._dev_update_busy, self._dev_updating = True, key
+        self._dev_text[key] = "Starting..."
+        port = bridge.port
+
+        def work():
+            try:
+                self._dev_queue.put(("progress", key, 0.0, "Downloading..."))
+                data = devs.download_firmware(_http_get, entry)
+                self._dev_queue.put(("progress", key, 0.0, "Waiting for the hub's port..."))
+                if not bridge.pause():
+                    raise volgas_wheel_ota.OtaError("couldn't free the hub's port")
+                try:
+                    last = [-1]
+
+                    def progress(done, total):
+                        if done * 100 // total != last[0]:
+                            last[0] = done * 100 // total
+                            self._dev_queue.put(("progress", key, done / total, f"Sending... {last[0]}%"))
+
+                    old, new, extra = run(data, port, progress)
+                finally:
+                    bridge.resume()
+                self._dev_queue.put(("done", key, old, new, extra))
+            except Exception as e:
+                log.exception("%s update failed", name)
+                self._dev_queue.put(("failed", key, str(e)))
+
+        threading.Thread(target=work, daemon=True, name=f"{key}-update").start()
+
+    def _start_hub_update(self, what, entry):
+        """The hub updates its own firmware (volgas_hub_update): sent over its usual link, written to its spare
+        slot, then it restarts into it."""
+        bridge = self._dash_bridge
+        if self._dev_update_busy or bridge is None or not bridge.is_hub:
+            return
+        if not messagebox.askyesno(
+                "Update hub", f"Update the hub to {what}?\n\nClose any game first: the motor is switched off and "
+                              "the hub restarts at the end, so the wheel disappears from Windows for a few "
+                              "seconds. It takes about two minutes. Don't unplug the hub meanwhile."):
+            return
+
+        def run(data, port, progress):
+            old, new = volgas_hub_update.update_hub(data, port=port, progress=progress, log=log.info)
+            return old, new, " The wheelbase calibrates again (the wheel turns a little)."
+
+        self._run_hub_port_update("hub", "hub", entry, run)
+
+    def _start_wheelbase_update(self, what, entry):
+        """The ODESC's firmware over CAN through the hub (volgas_odesc_update)."""
+        bridge = self._dash_bridge
+        if self._dev_update_busy or bridge is None or not bridge.is_hub:
+            return
+        if self._wb_kind != "hub":
+            self._notify("Only the wheelbase driven by the hub can be updated from here.", "warn")
+            return
+        if not messagebox.askyesno(
+                "Update wheelbase", f"Update the wheelbase (ODESC) to {what}?\n\nClose any game first and keep "
+                                    "your hands off the wheel: the motor stops, and afterwards it calibrates "
+                                    "(the wheel turns a little each way). It takes about a minute."):
+            return
+        wb = bridge.hub_wheelbase
+        old = wb[1].get("odesc_fw", 0) if wb else 0
+
+        def run(data, port, progress):
+            volgas_odesc_update.update_odesc(data, port=port, progress=progress, log=log.info)
+            return old, None, " It's restarting and calibrating (the wheel turns a little each way)."
+
+        self._run_hub_port_update("wheelbase", "wheelbase", entry, run)
 
     # ---------- wheel buttons (markers, calibration) ----------
 

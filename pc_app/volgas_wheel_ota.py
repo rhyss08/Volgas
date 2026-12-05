@@ -108,7 +108,8 @@ class Hub:
         if p is None or len(p) < 6:
             return None
         linked, model, fw, buttons, rssi = struct.unpack("<BBHBb", p[:6])
-        return {"linked": bool(linked), "model": model, "fw": fw, "buttons": buttons, "rssi": rssi}
+        hub_fw = struct.unpack_from("<H", p, 14)[0] if len(p) >= 16 else 0   # 0: a hub too old to report it
+        return {"linked": bool(linked), "model": model, "fw": fw, "buttons": buttons, "rssi": rssi, "hub_fw": hub_fw}
 
     def ota(self, msg_type, payload=b"", timeout=0.3, tries=20):
         """Send an update command until the wheel answers; returns (status, next_offset)."""

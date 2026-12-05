@@ -228,8 +228,9 @@ class DashBridge:
         self._last_hub_frame = now
         if msg_type == USB_WHEEL_STATUS and len(payload) >= 6:
             linked, model, fw, buttons, rssi = struct.unpack("<BBHBb", payload[:6])
+            hub_fw = struct.unpack_from("<H", payload, 14)[0] if len(payload) >= 16 else 0   # 0: not reported
             self.hub_status = (now, {"linked": bool(linked), "model": model, "fw": fw, "buttons": buttons,
-                                     "rssi": rssi})
+                                     "rssi": rssi, "hub_fw": hub_fw})
             if len(payload) >= 14:
                 raw, mapped = struct.unpack("<II", payload[6:14])
                 self.hub_buttons = (now, raw, mapped)
@@ -250,6 +251,8 @@ class DashBridge:
             off = n + 2 + struct.calcsize(HUB_WB_FEEL_FMT)
             temps = struct.unpack_from("<hh", payload, off) if len(payload) >= off + 4 else (HUB_TEMP_UNKNOWN,) * 2
             values["fet_temp"], values["motor_temp"] = (None if t == HUB_TEMP_UNKNOWN else t / 10 for t in temps)
+            # then uint16 ODESC firmware version (0 = not reported)
+            values["odesc_fw"] = struct.unpack_from("<H", payload, off + 4)[0] if len(payload) >= off + 6 else 0
             self.hub_wheelbase = (now, values)
 
     def pause(self, timeout=5.0):

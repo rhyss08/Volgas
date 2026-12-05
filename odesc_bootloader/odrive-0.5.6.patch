@@ -1,6 +1,6 @@
 ODrive 0.5.6 changes for the ODESC (apply in a clean fw-v0.5.6 checkout: git apply odrive-0.5.6.patch;
 build with odesc_bootloader/build.sh): linked at 0x08008000 behind our CAN bootloader, CAN fixes (encoder
-estimates from the encoder, any CAN error cleared), Get_Temperature (0x1E), 20 kHz PWM / 6.7 kHz current loop
+estimates from the encoder, any CAN error cleared), Get_Temperature (0x1E), Get_Version (0x1F), 20 kHz PWM / 6.7 kHz current loop
 (TIM_1_8_PERIOD_CLOCKS 4200, RCR 2), UART fix.
 
 diff --git a/Firmware/Board/v3/Inc/main.h b/Firmware/Board/v3/Inc/main.h
@@ -68,10 +68,10 @@ index 4158616..c5fe88c 100644
  
  add_pkg(board)
 diff --git a/Firmware/communication/can/can_simple.cpp b/Firmware/communication/can/can_simple.cpp
-index 988c3c4..a866120 100644
+index 988c3c4..ccfd085 100644
 --- a/Firmware/communication/can/can_simple.cpp
 +++ b/Firmware/communication/can/can_simple.cpp
-@@ -158,6 +158,10 @@ void CANSimple::do_command(Axis& axis, const can_Message_t& msg) {
+@@ -158,6 +158,14 @@ void CANSimple::do_command(Axis& axis, const can_Message_t& msg) {
          case MSG_GET_CONTROLLER_ERROR:
              get_controller_error_callback(axis);
              break;
@@ -79,10 +79,14 @@ index 988c3c4..a866120 100644
 +            if (msg.rtr || msg.len == 0)
 +                get_temperature_callback(axis);
 +            break;
++        case MSG_GET_VERSION:
++            if (msg.rtr || msg.len == 0)
++                get_version_callback(axis);
++            break;
          default:
              break;
      }
-@@ -238,8 +242,8 @@ bool CANSimple::get_encoder_estimates_callback(const Axis& axis) {
+@@ -238,8 +246,8 @@ bool CANSimple::get_encoder_estimates_callback(const Axis& axis) {
      txmsg.isExt = axis.config_.can.is_extended;
      txmsg.len = 8;
  
@@ -93,10 +97,24 @@ index 988c3c4..a866120 100644
  
      return canbus_->send_message(txmsg);
  }
-@@ -329,6 +333,17 @@ void CANSimple::set_vel_gains_callback(Axis& axis, const can_Message_t& msg) {
+@@ -329,6 +337,31 @@ void CANSimple::set_vel_gains_callback(Axis& axis, const can_Message_t& msg) {
      axis.controller_.config_.vel_integrator_gain = can_getSignal<float>(msg, 32, 32, true);
  }
  
++// Our ODESC firmware's own version, for Volgas's Device updates (bump with every release of odesc-app.bin).
++static const uint16_t ODESC_FW_VERSION = 0x0100;   // 1.0
++
++bool CANSimple::get_version_callback(const Axis& axis) {
++    can_Message_t txmsg;
++    txmsg.id = axis.config_.can.node_id << NUM_CMD_ID_BITS;
++    txmsg.id += MSG_GET_VERSION;
++    txmsg.isExt = axis.config_.can.is_extended;
++    txmsg.len = 2;
++    txmsg.buf[0] = ODESC_FW_VERSION & 0xFF;
++    txmsg.buf[1] = ODESC_FW_VERSION >> 8;
++    return canbus_->send_message(txmsg);
++}
++
 +bool CANSimple::get_temperature_callback(const Axis& axis) {
 +    can_Message_t txmsg;
 +    txmsg.id = axis.config_.can.node_id << NUM_CMD_ID_BITS;
@@ -112,22 +130,24 @@ index 988c3c4..a866120 100644
      can_Message_t txmsg;
      txmsg.id = axis.config_.can.node_id << NUM_CMD_ID_BITS;
 diff --git a/Firmware/communication/can/can_simple.hpp b/Firmware/communication/can/can_simple.hpp
-index 58b6982..b499283 100644
+index 58b6982..1388c8f 100644
 --- a/Firmware/communication/can/can_simple.hpp
 +++ b/Firmware/communication/can/can_simple.hpp
-@@ -37,6 +37,7 @@ class CANSimple {
+@@ -37,6 +37,8 @@ class CANSimple {
          MSG_SET_VEL_GAINS,
          MSG_GET_ADC_VOLTAGE,
          MSG_GET_CONTROLLER_ERROR,
 +        MSG_GET_TEMPERATURE,  // 0x1E, ours (hub_s3): float FET temp, float motor temp [C]
++        MSG_GET_VERSION,      // 0x1F, ours (hub_s3): uint16 ODESC_FW_VERSION (major << 8 | minor)
          MSG_CO_HEARTBEAT_CMD = 0x700,  // CANOpen NMT Heartbeat  SEND
      };
  
-@@ -58,6 +59,7 @@ class CANSimple {
+@@ -58,6 +60,8 @@ class CANSimple {
      bool get_motor_error_callback(const Axis& axis);
      bool get_encoder_error_callback(const Axis& axis);
      bool get_controller_error_callback(const Axis& axis);
 +    bool get_temperature_callback(const Axis& axis);
++    bool get_version_callback(const Axis& axis);
      bool get_sensorless_error_callback(const Axis& axis);
      bool get_encoder_estimates_callback(const Axis& axis);
      bool get_encoder_count_callback(const Axis& axis);

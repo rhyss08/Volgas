@@ -25,7 +25,7 @@ DEVICE_NAMES = {
 
 # Which devices Volgas can actually update. The others show up on the Updates
 # page with their version and a check, but their update isn't built yet.
-UPDATABLE = {"dash", "pedals"}
+UPDATABLE = {"dash", "pedals", "hub", "wheelbase"}   # wheelbase: the ODESC on the hub (not an FFBeast board)
 
 MANIFEST_ASSET = "firmware.json"
 

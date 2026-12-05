@@ -7,6 +7,7 @@
 #include "volgas_link.h"
 #include "wheel_hid.h"
 #include "wheelbase.h"
+#include "hub_ota.h"
 
 // ==========================================
 //   ESP32-S3 HUB (N16R8 DevKitC-1, 2026-11-13)
@@ -85,7 +86,8 @@ unsigned long maxLoopGapUs = 0, maxSteerWaitUs = 0;   // worst cases per 2 s (hu
 #define USB_BTN_MAP_GET 0x45 // PC -> hub: asks for USB_BTN_MAP
 #define USB_BTN_MAP_SET 0x46 // PC -> hub: uint8 map[32]; stored, then answered with USB_BTN_MAP
 #define USB_OTA_ACK   0x50   // hub -> PC: uint8 status, uint32 next (the wheel's LINK_OTA_ACK)
-#define USB_WHEEL_STATUS 0x51  // hub -> PC: uint8 linked, uint8 model, uint16 fw, uint8 buttons, int8 rssi, uint32 raw, uint32 mapped
+#define USB_WHEEL_STATUS 0x51  // hub -> PC: uint8 linked, uint8 model, uint16 fw, uint8 buttons, int8 rssi, uint32 raw, uint32 mapped,
+                               //            uint16 hub firmware version
 #define USB_BTN_MAP   0x52   // hub -> PC: uint8 map[32] (the map in effect)
 #define USB_BUTTONS   0x53   // hub -> PC: uint32 raw, uint32 mapped; sent on every change
 #define USB_WB_GET    0x47   // PC -> hub: asks for USB_WB_STATUS
@@ -104,11 +106,19 @@ unsigned long maxLoopGapUs = 0, maxSteerWaitUs = 0;   // worst cases per 2 s (hu
 #define USB_CAPTURE_START 0x4E // PC -> hub: record the next 1000 cycles
 #define USB_CAPTURE_GET   0x4F // PC -> hub: uint16 first sample; answered with USB_CAPTURE_DATA
 #define USB_CAPTURE_DATA  0x56 // hub -> PC: uint16 first, uint8 count (0 = not finished), count x 25-byte samples
+// The hub's own firmware update (hub_ota.h), answered with USB_HUB_OTA_ACK. Volgas drives it (volgas_hub_update.py).
+#define USB_HUB_OTA_BEGIN 0x58 // PC -> hub: uint32 size, char md5[32] (lowercase hex)
+#define USB_HUB_OTA_DATA  0x59 // PC -> hub: uint32 offset, data (at most 240 bytes)
+#define USB_HUB_OTA_END   0x5A // PC -> hub: check the image and restart into it
+#define USB_HUB_OTA_ABORT 0x5B // PC -> hub
+#define USB_HUB_OTA_ACK   0x5C // hub -> PC: uint8 command, uint8 status (hubota::OK...DONE), uint32 next offset
+// This firmware's version (major << 8 | minor), in USB_WHEEL_STATUS for Volgas's Device updates. Bump per release.
+const uint16_t HUB_FW_VERSION = 0x0100;   // 1.0
 #define USB_WB_STATUS 0x54   // hub -> PC (40 bytes): the settings as above, uint8 state (0 searching, 1 calibrating, 2 running,
                              //            3 fault), uint8 motor on, float angle deg, float torque Nm, uint8 PID state
                              //            bits, int32 errors: board, axis, motor, encoder, controller, uint16 lock strength 1/100 Nm,
                              //            the feel settings as in USB_WB_SET, int16 ODESC FET and motor temperature
-                             //            1/10 degC (INT16_MIN = unknown) (52 bytes in all)
+                             //            1/10 degC (INT16_MIN = unknown), uint16 ODESC firmware version (0 = unknown) (54 bytes in all)
 
 uint8_t wheelMac[6];
 bool wheelKnown = false;
@@ -222,7 +232,8 @@ size_t cdcWrite(const uint8_t* d, size_t n) {
 
 // Volgas's link on the game controller (wheel_hid.h): frames to send queue here and go out a report at a time
 // (VOLGAS_CHUNK bytes) from loop(). A frame that doesn't fit is dropped whole, so the hub never waits for Volgas.
-bool replyOnHid = false;          // the last frame from Volgas came over the game controller
+bool replyOnHid = false;
+bool volgasSeen = false;          // Volgas has sent a frame since the hub started (hub_ota.h probation)          // the last frame from Volgas came over the game controller
 unsigned long volgasHidMs = 0;    // when it last sent one that way
 uint8_t hidTx[4096];
 size_t hidTxHead = 0, hidTxLen = 0;
@@ -314,7 +325,7 @@ void flushDash() {
 void sendWheelbaseStatus() {
   WheelSettings s = cfg::get();
   wb::Status b = wb::status();
-  uint8_t p[52];
+  uint8_t p[54];
   float angle = STEERING_DIRECTION * b.pos * 360;
   float torque = STEERING_DIRECTION * b.torque;
   int32_t errs[5] = {(int32_t)b.boardErr, (int32_t)b.axisErr, (int32_t)b.motorErr, (int32_t)b.encoderErr,
@@ -343,6 +354,7 @@ void sendWheelbaseStatus() {
   // exactly 0.0: ODrive's motor thermistor is disabled (none fitted) - it reports 0 then, not NaN
   if (!isnan(b.motorTemp) && b.motorTemp != 0.0f) temps[1] = (int16_t)constrain(b.motorTemp * 10, -3000.0f, 3000.0f);
   memcpy(p + 48, temps, 4);
+  memcpy(p + 52, &b.odescFw, 2);
   usbSendFrame(USB_WB_STATUS, p, sizeof(p));
 }
 
@@ -385,12 +397,13 @@ void handleUsbFrame(uint8_t type, const uint8_t* payload, uint8_t len) {
     sendToWheel(&h, sizeof(h));
   } else if (type == USB_WHEEL_INFO) {
     bool linked = wheelKnown && millis() - lastWheelMs < LINK_WHEEL_TIMEOUT_MS;
-    uint8_t s[14] = {(uint8_t)linked, helloSeen ? lastHello.modelId : (uint8_t)0, 0, 0,
+    uint8_t s[16] = {(uint8_t)linked, helloSeen ? lastHello.modelId : (uint8_t)0, 0, 0,
                      helloSeen ? lastHello.buttonCount : (uint8_t)0, (uint8_t)lastRssi};
     uint16_t fw = helloSeen ? lastHello.fwVersion : 0;
     memcpy(s + 2, &fw, 2);
     memcpy(s + 6, &rawButtons, 4);
     memcpy(s + 10, &wheelButtons, 4);
+    memcpy(s + 14, &HUB_FW_VERSION, 2);
     usbSendFrame(USB_WHEEL_STATUS, s, sizeof(s));
   } else if (type == USB_WB_SET && len >= 7) {
     WheelSettings s = cfg::get();   // fields an older Volgas doesn't send keep their value
@@ -452,6 +465,25 @@ void handleUsbFrame(uint8_t type, const uint8_t* payload, uint8_t len) {
     uint8_t a[6] = {type, status};
     memcpy(a + 2, &next, 4);
     usbSendFrame(USB_ODESC_ACK, a, sizeof(a));
+  } else if (type >= USB_HUB_OTA_BEGIN && type <= USB_HUB_OTA_ABORT) {
+    uint8_t status = hubota::NOT_STARTED;
+    if (type == USB_HUB_OTA_BEGIN && len == 36) {
+      uint32_t size;
+      memcpy(&size, payload, 4);
+      status = hubota::begin(size, payload + 4);
+    } else if (type == USB_HUB_OTA_DATA && len > 4) {
+      uint32_t offset;
+      memcpy(&offset, payload, 4);
+      status = hubota::data(offset, payload + 4, len - 4);
+    } else if (type == USB_HUB_OTA_END) {
+      status = hubota::end();
+    } else if (type == USB_HUB_OTA_ABORT) {
+      hubota::abort();
+      status = hubota::OK;
+    }
+    uint8_t a[6] = {type, status};
+    memcpy(a + 2, &hubota::next, 4);
+    usbSendFrame(USB_HUB_OTA_ACK, a, sizeof(a));
   } else if (type == USB_BTN_MAP_GET) {
     usbSendFrame(USB_BTN_MAP, btnMap, sizeof(btnMap));
   } else if (type == USB_BTN_MAP_SET) {
@@ -500,6 +532,7 @@ void pollUsb() {
     cdcLastInMs = millis();
     if (cdcParser.feed(b)) {
       cdcFramesIn++;
+      volgasSeen = true;
       replyOnHid = false;
       handleUsbFrame(cdcParser.type, cdcParser.payload, cdcParser.len);
     }
@@ -510,6 +543,7 @@ void pollUsb() {
     for (size_t i = 0; i < n; i++) {
       if (hidParser.feed(buf[i])) {
         hidFramesIn++;
+        volgasSeen = true;
         replyOnHid = true;
         volgasHidMs = millis();
         handleUsbFrame(hidParser.type, hidParser.payload, hidParser.len);
@@ -541,6 +575,7 @@ void setup() {
   Wheel.begin();
   wb::begin();
   usbdiag::begin();
+  hubota::probationBegin();
   USBSerial.onEvent(ARDUINO_USB_CDC_RX_OVERFLOW_EVENT, onCdcEvent);
   // A fast slider drag overloaded the USB serial (2026-11-30): the 64-byte send buffer filled, each write
   // blocked for the default 250 ms, the loop stopped reading, the 256-byte receive buffer overflowed - and
@@ -556,6 +591,7 @@ void setup() {
 void loop() {
   unsigned long now = millis();
   cfg::saveWhenIdle(prefs);
+  hubota::poll(volgasSeen);
   usbdiag::poll(!replyOnHid && volgasOnSerial() && cdcLastShortMs > cdcLastGoodMs);
 
   // The capture over the debug port too (when the native USB isn't plugged in): 'c' starts it, and once
