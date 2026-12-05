@@ -1,6 +1,6 @@
 """Wireless firmware update for the wheel, through the hub.
 
-The PC sends the image to the hub over USB serial one chunk at a time; the
+The PC sends the image to the hub (volgas_hub_hid, or USB serial) one chunk at a time; the
 hub radios each chunk to the wheel and passes back the wheel's answer, which
 names the offset it wants next (see volgas_link.h and hub_s3.ino). A lost
 chunk or answer is just sent again. When everything has arrived the wheel
@@ -23,6 +23,7 @@ import serial
 import serial.tools.list_ports
 
 from volgas_devices import format_wheel_version as fw_text
+from volgas_hub_hid import HubHidPort, find_hub_hid, is_hid_port
 
 ESP32_VID, ESP32_PID = 0x303A, 0x1001
 SYNC0, SYNC1 = 0xAA, 0x55
@@ -84,7 +85,7 @@ class FrameReader:
 
 class Hub:
     def __init__(self, port):
-        self.ser = serial.Serial(port, 115200, timeout=0.02)
+        self.ser = HubHidPort(port) if is_hid_port(port) else serial.Serial(port, 115200, timeout=0.02)
         self.reader = FrameReader()
 
     def close(self):
@@ -119,8 +120,8 @@ class Hub:
 
 
 def find_hub_port():
-    """The hub is the Espressif board that answers a wheel-info request (the
-    wheel's own USB port ignores it)."""
+    """The Espressif board that answers a wheel-info request over serial (the wheel's own USB port ignores it),
+    else the hub's game-controller link (volgas_hub_hid)."""
     for p in serial.tools.list_ports.comports():
         if p.vid != ESP32_VID or p.pid != ESP32_PID:
             continue
@@ -133,7 +134,7 @@ def find_hub_port():
                 return p.device
         finally:
             hub.close()
-    return None
+    return find_hub_hid()
 
 
 def update_wheel(image, port=None, progress=lambda done, total: None, log=print):
@@ -194,7 +195,7 @@ def update_wheel(image, port=None, progress=lambda done, total: None, log=print)
     except Exception:
         try:
             hub.ser.write(build_frame(USB_OTA_ABORT))
-        except serial.SerialException:
+        except (serial.SerialException, OSError):
             pass
         raise
     finally:
@@ -210,7 +211,7 @@ def main():
         image = f.read()
     try:
         old, new = update_wheel(image, args.port)
-    except (OtaError, serial.SerialException) as e:
+    except (OtaError, serial.SerialException, OSError) as e:
         sys.exit(f"update failed: {e}")
     print(f"done: firmware {fw_text(old)} -> {fw_text(new)}")
 

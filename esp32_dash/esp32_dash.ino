@@ -72,8 +72,13 @@ const uint8_t COL_PINS[] = {13, 2, 3};
 #define ROW_COUNT (sizeof(ROW_PINS) / sizeof(ROW_PINS[0]))
 #define COL_COUNT (sizeof(COL_PINS) / sizeof(COL_PINS[0]))
 #define BUTTON_COUNT (ROW_COUNT * COL_COUNT)
-#define BUTTON_DEBOUNCE_READS 6   // a change counts once it reads the same this many loops in a row (~20 ms):
-                                  // the matrix has no diodes and only the chip's weak pull-ups, so it picks up noise
+// Each button debounces on its own. The matrix has no diodes and only the chip's weak pull-ups, and
+// pressing one button made neighbours read pressed for 15-35 ms (recorded 2026-11-30, the day the hub's own
+// FFB started: likely motor noise through the slip ring), so 5.4 made a new press hold 45 ms. 5.5 tests
+// 20 ms (5.3's speed) now that the hub's release flicker is fixed (2026-12-05): neighbours came back with the
+// motor on (25-31 ms). 5.6: 35 ms, just above that, with the ODESC at 20 kHz PWM (fewer of them).
+#define BUTTON_PRESS_MS 35
+#define BUTTON_RELEASE_MS 20
 
 // ST7735 display wiring (own bus, HSPI/default global SPI):
 //   VCC -> 3.3V, GND -> GND, LED (backlight) -> GPIO7
@@ -769,7 +774,7 @@ const uint8_t BROADCAST[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 // GPIO7, hub status only when lost, clock centred); from 5.1 on it's
 // major << 8 | minor (volgas_devices.format_wheel_version), so 0x0501 is 5.1
 // and still compares higher than the old plain 5.
-const uint16_t WHEEL_FW_VERSION = 0x0503;   // 5.3: ghost presses filtered (5.2: steadier scan, 5.1: the date)
+const uint16_t WHEEL_FW_VERSION = 0x0506;   // 5.6: presses hold 35 ms (5.5: 20 ms; 5.4: each button debounced, 45 ms; 5.3: ghost presses filtered, 5.2: steadier scan, 5.1: the date)
 
 struct RxPacket {
   uint8_t mac[6];
@@ -1036,16 +1041,19 @@ uint32_t filterGhosts(uint32_t pins, uint32_t held) {
 }
 
 void readButtons() {
-  static uint32_t candidate = 0;
-  static uint8_t stableReads = 0;
+  static uint32_t lastPins = 0;
+  static unsigned long changedMs[BUTTON_COUNT] = {};
+  unsigned long now = millis();
   uint32_t pins = filterGhosts(matrixScan(), wheelButtons);
-  if (pins == candidate) {
-    if (stableReads < BUTTON_DEBOUNCE_READS) stableReads++;
-  } else {
-    candidate = pins;
-    stableReads = 1;
+  for (uint8_t i = 0; i < BUTTON_COUNT; i++) {
+    uint32_t bit = 1UL << i;
+    if ((pins ^ lastPins) & bit) changedMs[i] = now;
+    if ((pins ^ wheelButtons) & bit) {
+      unsigned long hold = (pins & bit) ? BUTTON_PRESS_MS : BUTTON_RELEASE_MS;
+      if (now - changedMs[i] >= hold) wheelButtons ^= bit;
+    }
   }
-  if (stableReads >= BUTTON_DEBOUNCE_READS) wheelButtons = candidate;
+  lastPins = pins;
 }
 
 void setup() {

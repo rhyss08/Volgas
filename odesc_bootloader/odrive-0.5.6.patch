@@ -1,0 +1,204 @@
+ODrive 0.5.6 changes for the ODESC (apply in a clean fw-v0.5.6 checkout: git apply odrive-0.5.6.patch;
+build with odesc_bootloader/build.sh): linked at 0x08008000 behind our CAN bootloader, CAN fixes (encoder
+estimates from the encoder, any CAN error cleared), Get_Temperature (0x1E), 20 kHz PWM / 6.7 kHz current loop
+(TIM_1_8_PERIOD_CLOCKS 4200, RCR 2), UART fix.
+
+diff --git a/Firmware/Board/v3/Inc/main.h b/Firmware/Board/v3/Inc/main.h
+index 26d75a0..492eaaf 100644
+--- a/Firmware/Board/v3/Inc/main.h
++++ b/Firmware/Board/v3/Inc/main.h
+@@ -67,12 +67,12 @@
+ 
+ /* Private define ------------------------------------------------------------*/
+ #define TIM_1_8_CLOCK_HZ 168000000
+-#define TIM_1_8_PERIOD_CLOCKS 3500
++#define TIM_1_8_PERIOD_CLOCKS 4200   // 20 kHz PWM like FFBeast (was 3500 = 24 kHz)
+ #define TIM_1_8_DEADTIME_CLOCKS 20
+ #define TIM_APB1_CLOCK_HZ 84000000
+ #define TIM_APB1_PERIOD_CLOCKS 4096
+ #define TIM_APB1_DEADTIME_CLOCKS 40
+-#define TIM_1_8_RCR 2
++#define TIM_1_8_RCR 2   // current loop 20 kHz / 3 = 6.7 kHz (10 kHz like FFBeast: TIMER_UPDATE_MISSED, 2026-12-05)
+ 
+ #define M0_nCS_Pin GPIO_PIN_13
+ #define M0_nCS_GPIO_Port GPIOC
+diff --git a/Firmware/Board/v3/STM32F405RGTx_FLASH.ld b/Firmware/Board/v3/STM32F405RGTx_FLASH.ld
+index 79e3744..683954e 100644
+--- a/Firmware/Board/v3/STM32F405RGTx_FLASH.ld
++++ b/Firmware/Board/v3/STM32F405RGTx_FLASH.ld
+@@ -44,7 +44,7 @@ MEMORY
+ {
+ RAM (xrw)      : ORIGIN = 0x20000000, LENGTH = 128K
+ CCMRAM (rw)      : ORIGIN = 0x10000000, LENGTH = 64K
+-FLASH (rx)      : ORIGIN = 0x8000000, LENGTH = 768K
++FLASH (rx)      : ORIGIN = 0x8008000, LENGTH = 736K  /* behind the Volgas CAN bootloader (sector 0) and its app record (sector 1) */
+ NVM (r)         : ORIGIN = 0x80C0000, LENGTH = 256K
+ }
+ 
+diff --git a/Firmware/Board/v3/Src/system_stm32f4xx.c b/Firmware/Board/v3/Src/system_stm32f4xx.c
+index bca0633..b572855 100644
+--- a/Firmware/Board/v3/Src/system_stm32f4xx.c
++++ b/Firmware/Board/v3/Src/system_stm32f4xx.c
+@@ -108,7 +108,7 @@
+ /*!< Uncomment the following line if you need to relocate your vector Table in
+      Internal SRAM. */
+ /* #define VECT_TAB_SRAM */
+-#define VECT_TAB_OFFSET  0x00 /*!< Vector Table base offset field. 
++#define VECT_TAB_OFFSET  0x8000 /*!< Vector Table base offset field. 
+                                    This value must be a multiple of 0x200. */
+ /******************************************************************************/
+ 
+diff --git a/Firmware/Tupfile.lua b/Firmware/Tupfile.lua
+index 4158616..c5fe88c 100644
+--- a/Firmware/Tupfile.lua
++++ b/Firmware/Tupfile.lua
+@@ -420,10 +420,10 @@ print('Using python command "'..python_command..'"')
+ 
+ -- Autogen files from YAML interface definitions
+ root_interface = board.include[1].root_interface
+-tup.frule{inputs={'fibre-cpp/interfaces_template.j2', extra_inputs='odrive-interface.yaml'}, command=python_command..' interface_generator_stub.py --definitions odrive-interface.yaml --template %f --output %o', outputs='autogen/interfaces.hpp'}
+-tup.frule{inputs={'fibre-cpp/function_stubs_template.j2', extra_inputs='odrive-interface.yaml'}, command=python_command..' interface_generator_stub.py --definitions odrive-interface.yaml --template %f --output %o', outputs='autogen/function_stubs.hpp'}
+-tup.frule{inputs={'fibre-cpp/endpoints_template.j2', extra_inputs='odrive-interface.yaml'}, command=python_command..' interface_generator_stub.py --definitions odrive-interface.yaml --generate-endpoints '..root_interface..' --template %f --output %o', outputs='autogen/endpoints.hpp'}
+-tup.frule{inputs={'fibre-cpp/type_info_template.j2', extra_inputs='odrive-interface.yaml'}, command=python_command..' interface_generator_stub.py --definitions odrive-interface.yaml --template %f --output %o', outputs='autogen/type_info.hpp'}
++--tup.frule{inputs={'fibre-cpp/interfaces_template.j2', extra_inputs='odrive-interface.yaml'}, command=python_command..' interface_generator_stub.py --definitions odrive-interface.yaml --template %f --output %o', outputs='autogen/interfaces.hpp'}
++--tup.frule{inputs={'fibre-cpp/function_stubs_template.j2', extra_inputs='odrive-interface.yaml'}, command=python_command..' interface_generator_stub.py --definitions odrive-interface.yaml --template %f --output %o', outputs='autogen/function_stubs.hpp'}
++--tup.frule{inputs={'fibre-cpp/endpoints_template.j2', extra_inputs='odrive-interface.yaml'}, command=python_command..' interface_generator_stub.py --definitions odrive-interface.yaml --generate-endpoints '..root_interface..' --template %f --output %o', outputs='autogen/endpoints.hpp'}
++--tup.frule{inputs={'fibre-cpp/type_info_template.j2', extra_inputs='odrive-interface.yaml'}, command=python_command..' interface_generator_stub.py --definitions odrive-interface.yaml --template %f --output %o', outputs='autogen/type_info.hpp'}
+ 
+ 
+ add_pkg(board)
+diff --git a/Firmware/communication/can/can_simple.cpp b/Firmware/communication/can/can_simple.cpp
+index 988c3c4..a866120 100644
+--- a/Firmware/communication/can/can_simple.cpp
++++ b/Firmware/communication/can/can_simple.cpp
+@@ -158,6 +158,10 @@ void CANSimple::do_command(Axis& axis, const can_Message_t& msg) {
+         case MSG_GET_CONTROLLER_ERROR:
+             get_controller_error_callback(axis);
+             break;
++        case MSG_GET_TEMPERATURE:
++            if (msg.rtr || msg.len == 0)
++                get_temperature_callback(axis);
++            break;
+         default:
+             break;
+     }
+@@ -238,8 +242,8 @@ bool CANSimple::get_encoder_estimates_callback(const Axis& axis) {
+     txmsg.isExt = axis.config_.can.is_extended;
+     txmsg.len = 8;
+ 
+-    can_setSignal<float>(txmsg, axis.controller_.pos_estimate_linear_src_.any().value_or(0.0f), 0, 32, true);
+-    can_setSignal<float>(txmsg, axis.controller_.vel_estimate_src_.any().value_or(0.0f), 32, 32, true);
++    can_setSignal<float>(txmsg, axis.encoder_.pos_estimate_.any().value_or(0.0f), 0, 32, true);  // encoder directly: the controller source is only connected in closed loop
++    can_setSignal<float>(txmsg, axis.encoder_.vel_estimate_.any().value_or(0.0f), 32, 32, true);
+ 
+     return canbus_->send_message(txmsg);
+ }
+@@ -329,6 +333,17 @@ void CANSimple::set_vel_gains_callback(Axis& axis, const can_Message_t& msg) {
+     axis.controller_.config_.vel_integrator_gain = can_getSignal<float>(msg, 32, 32, true);
+ }
+ 
++bool CANSimple::get_temperature_callback(const Axis& axis) {
++    can_Message_t txmsg;
++    txmsg.id = axis.config_.can.node_id << NUM_CMD_ID_BITS;
++    txmsg.id += MSG_GET_TEMPERATURE;
++    txmsg.isExt = axis.config_.can.is_extended;
++    txmsg.len = 8;
++    can_setSignal<float>(txmsg, axis.motor_.fet_thermistor_.temperature_, 0, 32, true);
++    can_setSignal<float>(txmsg, axis.motor_.motor_thermistor_.temperature_, 32, 32, true);
++    return canbus_->send_message(txmsg);
++}
++
+ bool CANSimple::get_iq_callback(const Axis& axis) {
+     can_Message_t txmsg;
+     txmsg.id = axis.config_.can.node_id << NUM_CMD_ID_BITS;
+diff --git a/Firmware/communication/can/can_simple.hpp b/Firmware/communication/can/can_simple.hpp
+index 58b6982..b499283 100644
+--- a/Firmware/communication/can/can_simple.hpp
++++ b/Firmware/communication/can/can_simple.hpp
+@@ -37,6 +37,7 @@ class CANSimple {
+         MSG_SET_VEL_GAINS,
+         MSG_GET_ADC_VOLTAGE,
+         MSG_GET_CONTROLLER_ERROR,
++        MSG_GET_TEMPERATURE,  // 0x1E, ours (hub_s3): float FET temp, float motor temp [C]
+         MSG_CO_HEARTBEAT_CMD = 0x700,  // CANOpen NMT Heartbeat  SEND
+     };
+ 
+@@ -58,6 +59,7 @@ class CANSimple {
+     bool get_motor_error_callback(const Axis& axis);
+     bool get_encoder_error_callback(const Axis& axis);
+     bool get_controller_error_callback(const Axis& axis);
++    bool get_temperature_callback(const Axis& axis);
+     bool get_sensorless_error_callback(const Axis& axis);
+     bool get_encoder_estimates_callback(const Axis& axis);
+     bool get_encoder_count_callback(const Axis& axis);
+diff --git a/Firmware/communication/can/odrive_can.cpp b/Firmware/communication/can/odrive_can.cpp
+index db6def5..55e5fed 100644
+--- a/Firmware/communication/can/odrive_can.cpp
++++ b/Firmware/communication/can/odrive_can.cpp
+@@ -64,11 +64,16 @@ void ODriveCAN::can_server_thread() {
+ 
+             // wait at least 1ms to prevent busy-spin on failed sends
+             osSemaphoreWait(sem_can, std::max(next_service_time, 1UL));
+-        } else if (status == HAL_CAN_ERROR_TIMEOUT) {
++        } else {
++            // Stock 0.5.6 only handled TIMEOUT: any other error (e.g. ACK errors while no other node is on
++            // the bus) left CAN silent until a reboot. Clear it and carry on; bus-off recovers in hardware (ABOM).
+             HAL_CAN_ResetError(handle_);
+-            status = HAL_CAN_Start(handle_);
+-            if (status == HAL_OK)
+-                status = HAL_CAN_ActivateNotification(handle_, CAN_IT_RX_FIFO0_MSG_PENDING | CAN_IT_TX_MAILBOX_EMPTY);
++            if (status & HAL_CAN_ERROR_TIMEOUT) {
++                status = HAL_CAN_Start(handle_);
++                if (status == HAL_OK)
++                    status = HAL_CAN_ActivateNotification(handle_, CAN_IT_RX_FIFO0_MSG_PENDING | CAN_IT_TX_MAILBOX_EMPTY);
++            }
++            osDelay(1);
+         }
+     }
+ }
+diff --git a/Firmware/communication/interface_uart.cpp b/Firmware/communication/interface_uart.cpp
+index 9cfc6ed..56cf778 100644
+--- a/Firmware/communication/interface_uart.cpp
++++ b/Firmware/communication/interface_uart.cpp
+@@ -20,6 +20,12 @@
+ static uint8_t dma_rx_buffer[UART_RX_BUFFER_SIZE];
+ static uint32_t dma_last_rcv_idx;
+ 
++// Volgas patch: the TX-complete interrupt used to signal the UART thread only through
++// uart_event_queue (4 slots, also fed at 8 kHz by the control loop, posted with timeout 0).
++// When the queue was full the event was lost, did_finish() never ran and the ASCII
++// protocol never replied again. The flag can't be lost and is checked on every event.
++static volatile bool uart_tx_done = false;
++
+ osThreadId uart_thread = 0;
+ static UART_HandleTypeDef* huart_ = nullptr;
+ const uint32_t stack_size_uart_thread = 4096;  // Bytes
+@@ -133,6 +139,11 @@ static void uart_server_thread(void * ctx) {
+             continue;
+         }
+ 
++        if (uart_tx_done) {
++            uart_tx_done = false;
++            uart_tx_stream.did_finish();
++        }
++
+         switch (event.value.v) {
+             case 1: {
+                 // This event is triggered by the control loop at 8kHz. This should be
+@@ -166,7 +177,7 @@ static void uart_server_thread(void * ctx) {
+             } break;
+ 
+             case 2: {
+-                uart_tx_stream.did_finish();
++                // handled by uart_tx_done above
+             } break;
+ 
+             case 3: { // stdout has data
+@@ -201,6 +212,7 @@ void uart_poll() {
+ 
+ void HAL_UART_TxCpltCallback(UART_HandleTypeDef* huart) {
+     if (huart == huart_) {
++        uart_tx_done = true;
+         osMessagePut(uart_event_queue, 2, 0);
+     }
+ }

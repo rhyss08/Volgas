@@ -292,7 +292,8 @@ class StatusPill(tk.Canvas):
 class Toaster:
     """Non-blocking messages in the bottom-right corner of the window,
     replacing modal pop-ups for information and warnings. Each message
-    disappears on its own after a few seconds, or when clicked."""
+    disappears on its own after a few seconds, or when clicked; a sticky one stays until it's closed (✕ or a
+    click) or close() is called."""
 
     MAX_VISIBLE = 3
 
@@ -300,7 +301,8 @@ class Toaster:
         self.root = root
         self._items = []
 
-    def show(self, text, kind="info", ms=T.TOAST_MS):
+    def show(self, text, kind="info", ms=T.TOAST_MS, sticky=False, on_close=None):
+        """on_close() runs when the user closes a sticky message (not when close() or a newer message does)."""
         fill, fg = STATUS_STYLES.get(kind, STATUS_STYLES["info"])
         frame = tk.Frame(self.root, bg=fill, highlightthickness=1, highlightbackground=fg, cursor="hand2")
         bar = tk.Frame(frame, bg=fg, width=T.px(4))
@@ -308,20 +310,41 @@ class Toaster:
         label = tk.Label(frame, text=text, font=T.FONT_BODY, fg=T.TEXT_PRIMARY, bg=fill, justify="left",
                          wraplength=T.px(360), padx=T.px(12), pady=T.px(10))
         label.pack(side="left")
-        for w in (frame, label, bar):
-            w.bind("<Button-1>", lambda _e, f=frame: self._dismiss(f))
+        frame.label, frame.on_close = label, on_close
+        clickable = [frame, label, bar]
+        if sticky:
+            close = tk.Label(frame, text="✕", font=T.FONT_BODY, fg=T.TEXT_SECONDARY, bg=fill, padx=T.px(10),
+                             cursor="hand2")
+            close.pack(side="right", fill="y")
+            clickable.append(close)
+        for w in clickable:
+            w.bind("<Button-1>", lambda _e, f=frame: self._dismiss(f, by_user=True))
         self._items.append(frame)
         while len(self._items) > self.MAX_VISIBLE:
             self._dismiss(self._items[0])
         self._relayout()
-        self.root.after(ms, lambda f=frame: self._dismiss(f))
+        if not sticky:
+            self.root.after(ms, lambda f=frame: self._dismiss(f))
         return frame
 
-    def _dismiss(self, frame):
+    def is_shown(self, frame):
+        return frame in self._items
+
+    def update(self, frame, text):
+        if frame in self._items and frame.label.cget("text") != text:
+            frame.label.config(text=text)
+            self._relayout()
+
+    def close(self, frame):
+        self._dismiss(frame)
+
+    def _dismiss(self, frame, by_user=False):
         if frame in self._items:
             self._items.remove(frame)
             frame.destroy()
             self._relayout()
+            if by_user and frame.on_close:
+                frame.on_close()
 
     def _relayout(self):
         y = -T.SPACE_4

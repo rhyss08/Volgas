@@ -1,6 +1,8 @@
 #pragma once
 #include "USBHID.h"
+#include <freertos/stream_buffer.h>
 #include "ffb.h"
+#include "usb_diag.h"
 
 // ==========================================
 //   The hub's game controller (2026-11-30)
@@ -13,8 +15,17 @@
 //
 // Input report 1: uint32 buttons, int16 X (-32767..32767).
 // Input report 2: PID state (paused, actuators enabled, safety switch, actuator power, playing).
+//
+// Volgas's link (2026-12-01): a vendor-defined collection with input report 0x30 and output report 0x31, 63 bytes
+// each: uint8 length + up to 62 bytes of the same AA 55 frames Volgas used to send over USB serial. The USB serial
+// side kept locking up for good (its send side jammed while the game controller kept working), so Volgas moved here.
+// It shares the game controller's endpoints: the hub's USB has no free ones for an interface of its own.
 
 #define WH_MAXFX 0x28   // ffb::MAX_EFFECTS (40)
+#define VOLGAS_IN_ID  0x30
+#define VOLGAS_OUT_ID 0x31
+#define VOLGAS_REPORT_LEN 63   // the 64-byte endpoint minus the report ID
+#define VOLGAS_CHUNK (VOLGAS_REPORT_LEN - 1)
 
 class WheelHID : public USBHIDDevice {
  public:
@@ -27,6 +38,7 @@ class WheelHID : public USBHIDDevice {
   }
 
   void begin() {
+    volgasRx = xStreamBufferCreate(4096, 1);
     ffb::begin();
     hid.begin();
   }
@@ -35,21 +47,45 @@ class WheelHID : public USBHIDDevice {
     uint8_t r[6];
     memcpy(r, &buttons, 4);
     memcpy(r + 4, &x, 2);
-    return hid.SendReport(1, r, sizeof(r), 5);
+    return report(1, r, sizeof(r), 5);
   }
 
-  bool sendState(uint8_t bits) { return hid.SendReport(ffb::ID_STATE, &bits, 1, 5); }
+  bool sendState(uint8_t bits) { return report(ffb::ID_STATE, &bits, 1, 5); }
+
+  bool sendVolgas(const uint8_t* data, uint8_t len) {
+    uint8_t r[VOLGAS_REPORT_LEN] = {len};
+    memcpy(r + 1, data, len);
+    return report(VOLGAS_IN_ID, r, sizeof(r), 2);
+  }
+
+  // Bytes Volgas sent (output report 0x31), in order; read by loop().
+  size_t readVolgas(uint8_t* dst, size_t max) { return xStreamBufferReceive(volgasRx, dst, max, 0); }
+  uint32_t volgasRxDropped = 0;
 
   uint16_t _onGetDescriptor(uint8_t* dst) override {
     memcpy(dst, DESCRIPTOR, sizeof(DESCRIPTOR));
     return sizeof(DESCRIPTOR);
   }
-  void _onOutput(uint8_t id, const uint8_t* buf, uint16_t len) override { ffb::onReport(id, buf, len); }
+  void _onOutput(uint8_t id, const uint8_t* buf, uint16_t len) override {
+    if (id == VOLGAS_OUT_ID) {
+      if (len >= 1 && buf[0] <= VOLGAS_CHUNK && buf[0] < len &&
+          xStreamBufferSend(volgasRx, buf + 1, buf[0], 0) != buf[0])
+        volgasRxDropped++;
+      return;
+    }
+    ffb::onReport(id, buf, len);
+  }
   void _onSetFeature(uint8_t id, const uint8_t* buf, uint16_t len) override { ffb::onReport(id, buf, len); }
   uint16_t _onGetFeature(uint8_t id, uint8_t* buf, uint16_t len) override { return ffb::onGetFeature(id, buf, len); }
 
  private:
+  bool report(uint8_t id, const void* data, size_t len, uint32_t timeoutMs) {
+    bool ok = hid.SendReport(id, data, len, timeoutMs);
+    usbdiag::sent(ok);
+    return ok;
+  }
   USBHID hid;
+  StreamBufferHandle_t volgasRx = nullptr;
   static constexpr uint8_t DESCRIPTOR[] = {
     0x05, 0x01,               // USAGE_PAGE (Generic Desktop)
     0x09, 0x04,               // USAGE (Joystick)
@@ -222,5 +258,14 @@ class WheelHID : public USBHIDDevice {
     0xC0,
 
     0xC0,                     // END_COLLECTION (Application)
+
+    // Volgas's link (see the top of this file)
+    0x06, 0x00, 0xFF,         // USAGE_PAGE (Vendor 0xFF00)
+    0x09, 0x01,               // USAGE (1)
+    0xA1, 0x01,               // COLLECTION (Application)
+    0x15, 0x00,  0x26, 0xFF, 0x00,  0x75, 0x08,  0x95, VOLGAS_REPORT_LEN,
+    0x85, VOLGAS_IN_ID,   0x09, 0x02,  0x81, 0x02,   // INPUT
+    0x85, VOLGAS_OUT_ID,  0x09, 0x03,  0x91, 0x02,   // OUTPUT
+    0xC0,
   };
 };

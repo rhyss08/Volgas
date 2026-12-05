@@ -13,9 +13,11 @@
 // ==========================================
 // The rig's USB device on the PC side (see CLAUDE.md "Planned architecture:
 // one-device hub"). This first version does the wireless half:
-//   - Volgas talks to it over USB serial exactly as it talked to the dash
-//     (same VID:PID, same esp32_dash_protocol.h frames); each complete
-//     frame is forwarded to the wheel over ESP-NOW (volgas_link.h).
+//   - Volgas talks to it with the dash's esp32_dash_protocol.h frames (same
+//     VID:PID), over the game controller's vendor reports (wheel_hid.h; since
+//     2026-12-01) or, from an older Volgas, the USB serial port; answers go
+//     back the way the last frame came. Dash frames are forwarded to the wheel
+//     over ESP-NOW (volgas_link.h).
 //   - The wheel's buttons arrive over ESP-NOW and go to the PC as this
 //     board's USB game controller. If the wheel goes quiet, every button is
 //     released.
@@ -59,6 +61,20 @@ QueueHandle_t rxQueue;
 // USB serial framing, shared with Volgas: AA 55 type len payload checksum
 // (8-bit sum of type, len and payload) - see esp32_dash_protocol.h. Types
 // below 0x40 are dash data for the wheel; these are for the hub itself.
+const unsigned long HID_MIN_GAP_US = 2000;   // steering reports at most 500 a second
+
+// The name Windows and games show. The USB product string alone isn't enough: games and joy.cpl read the HID
+// interface's own string, which the core's USBHID.cpp hardcodes as "TinyUSB HID". The linker wraps the core's
+// string registration so that one becomes our name - BUILD WITH
+//   --build-property "compiler.c.elf.extra_flags=-Wl,--wrap=tinyusb_add_string_descriptor"
+// (without it the link fails on __real_tinyusb_add_string_descriptor, rather than silently showing "TinyUSB HID").
+#define HUB_PRODUCT_NAME "Volgas F15"
+extern "C" uint8_t __real_tinyusb_add_string_descriptor(const char* str);
+extern "C" uint8_t __wrap_tinyusb_add_string_descriptor(const char* str) {
+  if (str && strcmp(str, "TinyUSB HID") == 0) str = HUB_PRODUCT_NAME;
+  return __real_tinyusb_add_string_descriptor(str);
+}
+unsigned long maxLoopGapUs = 0, maxSteerWaitUs = 0;   // worst cases per 2 s (hub log)
 #define USB_SYNC0 0xAA
 #define USB_SYNC1 0x55
 #define USB_OTA_BEGIN 0x40   // PC -> hub: uint32 size, char md5[32]
@@ -74,11 +90,25 @@ QueueHandle_t rxQueue;
 #define USB_BUTTONS   0x53   // hub -> PC: uint32 raw, uint32 mapped; sent on every change
 #define USB_WB_GET    0x47   // PC -> hub: asks for USB_WB_STATUS
 #define USB_WB_SET    0x48   // PC -> hub: uint16 range deg, uint8 strength %, uint8 damping %, uint16 max torque 1/100 Nm,
-                             //            uint8 forces on; stored, then answered with USB_WB_STATUS
+                             //            uint8 forces on[, uint16 lock strength 1/100 Nm[, uint8 friction, inertia,
+                             //            speed damping, small-force boost, smoothing, centring %, uint16 max wheel
+                             //            speed deg/s (0 = off)]]; applied (no reply: ask with USB_WB_GET)
 #define USB_WB_CENTRE 0x49   // PC -> hub: the wheel's position now is straight ahead; answered with USB_WB_STATUS
-#define USB_WB_STATUS 0x54   // hub -> PC (38 bytes): the settings as above, uint8 state (0 searching, 1 calibrating, 2 running,
+// ODESC firmware update over CAN (wheelbase.h upd::, odesc_bootloader/). Each is answered with USB_ODESC_ACK.
+#define USB_ODESC_BEGIN 0x4A // PC -> hub: uint32 size, uint32 crc (STM32 CRC of the whole image)
+#define USB_ODESC_DATA  0x4B // PC -> hub: uint32 offset, data (multiple of 8 bytes, at most 240)
+#define USB_ODESC_END   0x4C // PC -> hub: check, mark valid, start ODrive
+#define USB_ODESC_ABORT 0x4D // PC -> hub
+#define USB_ODESC_ACK   0x55 // hub -> PC: uint8 command, uint8 status (BL_* or 0x80 no bootloader / 0x81 no answer), uint32 next offset
+// Diagnostics: 1 kHz capture of the force loop (wheelbase.h wb::capture).
+#define USB_CAPTURE_START 0x4E // PC -> hub: record the next 1000 cycles
+#define USB_CAPTURE_GET   0x4F // PC -> hub: uint16 first sample; answered with USB_CAPTURE_DATA
+#define USB_CAPTURE_DATA  0x56 // hub -> PC: uint16 first, uint8 count (0 = not finished), count x 25-byte samples
+#define USB_WB_STATUS 0x54   // hub -> PC (40 bytes): the settings as above, uint8 state (0 searching, 1 calibrating, 2 running,
                              //            3 fault), uint8 motor on, float angle deg, float torque Nm, uint8 PID state
-                             //            bits, int32 errors: board, axis, motor, encoder, controller
+                             //            bits, int32 errors: board, axis, motor, encoder, controller, uint16 lock strength 1/100 Nm,
+                             //            the feel settings as in USB_WB_SET, int16 ODESC FET and motor temperature
+                             //            1/10 degC (INT16_MIN = unknown) (52 bytes in all)
 
 uint8_t wheelMac[6];
 bool wheelKnown = false;
@@ -155,6 +185,69 @@ void learnWheel(const uint8_t* mac) {
 }
 
 uint32_t cdcBytesIn = 0, cdcFramesIn = 0, cdcFramesOut = 0, cdcShortWrites = 0;   // debug counters
+// Diagnostics for the USB serial stalling (2026-11-30): never reset, so the log shows when things happened.
+volatile uint32_t cdcRxOverflows = 0;
+unsigned long cdcLastInMs = 0, cdcMaxWriteMs = 0;
+unsigned long cdcLastGoodMs = 0, cdcLastShortMs = 0;   // last whole / cut-off frame written (usb_diag.h jam check)
+
+void onCdcEvent(void*, esp_event_base_t, int32_t id, void*) {
+  if (id == ARDUINO_USB_CDC_RX_OVERFLOW_EVENT) cdcRxOverflows++;
+}
+
+// Volgas has sent a frame over the USB serial lately (it polls 20 times a second, or once a second while it
+// thinks the hub is gone).
+bool volgasOnSerial() { return cdcLastInMs && millis() - cdcLastInMs < 3000; }
+
+// The core's USBCDC writes nothing while TinyUSB's DTR flag is off. That flag got lost with Volgas still holding
+// the port (2026-12-01 20:56, no reply for 14 min until Volgas reopened the port), so while Volgas is evidently
+// there, write through TinyUSB directly, never more than there's room for (with DTR off the FIFO overwrites).
+uint32_t cdcDtrLostWrites = 0;
+bool cdcBypass() { return !tud_cdc_n_connected(0) && volgasOnSerial(); }
+
+int cdcRoom() { return cdcBypass() ? (int)tud_cdc_n_write_available(0) : USBSerial.availableForWrite(); }
+
+size_t cdcWrite(const uint8_t* d, size_t n) {
+  if (!cdcBypass()) return USBSerial.write(d, n);
+  cdcDtrLostWrites++;
+  size_t done = 0;
+  unsigned long t0 = millis();
+  while (done < n && millis() - t0 < 5) {
+    uint32_t room = tud_cdc_n_write_available(0);
+    if (room) done += tud_cdc_n_write(0, d + done, min((uint32_t)(n - done), room));
+    tud_cdc_n_write_flush(0);
+    if (!room) vTaskDelay(1);
+  }
+  return done;
+}
+
+// Volgas's link on the game controller (wheel_hid.h): frames to send queue here and go out a report at a time
+// (VOLGAS_CHUNK bytes) from loop(). A frame that doesn't fit is dropped whole, so the hub never waits for Volgas.
+bool replyOnHid = false;          // the last frame from Volgas came over the game controller
+unsigned long volgasHidMs = 0;    // when it last sent one that way
+uint8_t hidTx[4096];
+size_t hidTxHead = 0, hidTxLen = 0;
+uint32_t hidFramesIn = 0, hidReportsOut = 0, hidTxDropped = 0;
+
+void hidTxPush(const uint8_t* data, size_t n) {
+  if (hidTxLen + n > sizeof(hidTx)) {
+    hidTxDropped++;
+    return;
+  }
+  for (size_t i = 0; i < n; i++) hidTx[(hidTxHead + hidTxLen + i) % sizeof(hidTx)] = data[i];
+  hidTxLen += n;
+}
+
+void flushVolgasHid() {
+  for (int sent = 0; sent < 3 && hidTxLen; sent++) {
+    uint8_t chunk[VOLGAS_CHUNK];
+    uint8_t n = min(hidTxLen, (size_t)VOLGAS_CHUNK);
+    for (uint8_t i = 0; i < n; i++) chunk[i] = hidTx[(hidTxHead + i) % sizeof(hidTx)];
+    if (!Wheel.sendVolgas(chunk, n)) return;
+    hidTxHead = (hidTxHead + n) % sizeof(hidTx);
+    hidTxLen -= n;
+    hidReportsOut++;
+  }
+}
 
 void usbSendFrame(uint8_t type, const uint8_t* payload, uint8_t len) {
   uint8_t frame[4 + 255 + 1];
@@ -168,9 +261,20 @@ void usbSendFrame(uint8_t type, const uint8_t* payload, uint8_t len) {
     sum += payload[i];
   }
   frame[4 + len] = sum;
-  size_t n = USBSerial.write(frame, 5 + len);
+  if (replyOnHid) {
+    hidTxPush(frame, 5 + len);
+    return;
+  }
+  unsigned long t0 = millis();
+  size_t n = cdcWrite(frame, 5 + len);
+  cdcMaxWriteMs = max(cdcMaxWriteMs, millis() - t0);
   cdcFramesOut++;
-  if (n != 5u + len) cdcShortWrites++;
+  if (n != 5u + len) {
+    cdcShortWrites++;
+    cdcLastShortMs = millis();
+  } else {
+    cdcLastGoodMs = millis();
+  }
 }
 
 void handlePacket(const RxPacket& p) {
@@ -210,7 +314,7 @@ void flushDash() {
 void sendWheelbaseStatus() {
   WheelSettings s = cfg::get();
   wb::Status b = wb::status();
-  uint8_t p[38];
+  uint8_t p[52];
   float angle = STEERING_DIRECTION * b.pos * 360;
   float torque = STEERING_DIRECTION * b.torque;
   int32_t errs[5] = {(int32_t)b.boardErr, (int32_t)b.axisErr, (int32_t)b.motorErr, (int32_t)b.encoderErr,
@@ -226,11 +330,30 @@ void sendWheelbaseStatus() {
   memcpy(p + 13, &torque, 4);
   p[17] = ffb::stateBits();
   memcpy(p + 18, errs, sizeof(errs));
+  memcpy(p + 38, &s.lockCNm, 2);
+  p[40] = s.friction;
+  p[41] = s.inertia;
+  p[42] = s.speedDamping;
+  p[43] = s.smallForceBoost;
+  p[44] = s.smoothing;
+  p[45] = s.centring;
+  memcpy(p + 46, &s.maxSpeedDegS, 2);
+  int16_t temps[2] = {INT16_MIN, INT16_MIN};   // 1/10 degC, INT16_MIN = unknown
+  if (!isnan(b.fetTemp)) temps[0] = (int16_t)constrain(b.fetTemp * 10, -3000.0f, 3000.0f);
+  // exactly 0.0: ODrive's motor thermistor is disabled (none fitted) - it reports 0 then, not NaN
+  if (!isnan(b.motorTemp) && b.motorTemp != 0.0f) temps[1] = (int16_t)constrain(b.motorTemp * 10, -3000.0f, 3000.0f);
+  memcpy(p + 48, temps, 4);
   usbSendFrame(USB_WB_STATUS, p, sizeof(p));
 }
 
 void handleUsbFrame(uint8_t type, const uint8_t* payload, uint8_t len) {
   if (type < 0x40) {
+    if (type == 0x01 && len >= 2) {   // MSG_DASH_TELEMETRY: uint16 speed km/h first (esp32_dash_protocol.h)
+      uint16_t kph;
+      memcpy(&kph, payload, 2);
+      cfg::carSpeedKph = kph;
+      cfg::carSpeedMs = millis();
+    }
     if (pendingDash.len + 5 + len > LINK_DASH_MAX) flushDash();
     uint8_t* out = pendingDash.data + pendingDash.len;
     out[0] = USB_SYNC0;
@@ -270,19 +393,65 @@ void handleUsbFrame(uint8_t type, const uint8_t* payload, uint8_t len) {
     memcpy(s + 10, &wheelButtons, 4);
     usbSendFrame(USB_WHEEL_STATUS, s, sizeof(s));
   } else if (type == USB_WB_SET && len >= 7) {
-    WheelSettings s;
+    WheelSettings s = cfg::get();   // fields an older Volgas doesn't send keep their value
+    if (len >= 9) memcpy(&s.lockCNm, payload + 7, 2);
+    if (len >= 17) {
+      s.friction = payload[9];
+      s.inertia = payload[10];
+      s.speedDamping = payload[11];
+      s.smallForceBoost = payload[12];
+      s.smoothing = payload[13];
+      s.centring = payload[14];
+      memcpy(&s.maxSpeedDegS, payload + 15, 2);
+    }
     memcpy(&s.rangeDeg, payload, 2);
     s.strength = payload[2];
     s.damping = payload[3];
     memcpy(&s.maxTorqueCNm, payload + 4, 2);
     s.enabled = payload[6];
-    cfg::set(s, &prefs);
-    sendWheelbaseStatus();
+    cfg::set(s, &prefs);   // no reply: Volgas asks for the status every 20 ms anyway, and a reply per change
+                           // during a fast slider drag helped overload the USB serial (2026-11-30)
   } else if (type == USB_WB_CENTRE) {
     cfg::setCentre(wb::status().rawPos);
     sendWheelbaseStatus();
   } else if (type == USB_WB_GET) {
     sendWheelbaseStatus();
+  } else if (type == USB_CAPTURE_START) {
+    wb::startCapture();
+  } else if (type == USB_CAPTURE_GET && len >= 2) {
+    uint16_t first;
+    memcpy(&first, payload, 2);
+    uint8_t out[3 + 9 * sizeof(wb::CaptureSample)];
+    uint8_t count = 0;
+    if (wb::captureDone())
+      while (count < 9 && first + count < wb::CAPTURE_N) {
+        memcpy(out + 3 + count * sizeof(wb::CaptureSample), &wb::capture[first + count], sizeof(wb::CaptureSample));
+        count++;
+      }
+    memcpy(out, &first, 2);
+    out[2] = count;
+    usbSendFrame(USB_CAPTURE_DATA, out, 3 + count * sizeof(wb::CaptureSample));
+  } else if (type >= USB_ODESC_BEGIN && type <= USB_ODESC_ABORT) {
+    uint8_t status = BL_BAD_ARG;
+    uint32_t next = 0;
+    if (type == USB_ODESC_BEGIN && len == 8) {
+      uint32_t size, crc;
+      memcpy(&size, payload, 4);
+      memcpy(&crc, payload + 4, 4);
+      status = wb::upd::beginUpdate(size, crc);
+    } else if (type == USB_ODESC_DATA && len > 4 && (len - 4) % 8 == 0) {
+      uint32_t offset;
+      memcpy(&offset, payload, 4);
+      status = wb::upd::sendBlock(offset, payload + 4, len - 4, &next);
+    } else if (type == USB_ODESC_END) {
+      status = wb::upd::endUpdate();
+    } else if (type == USB_ODESC_ABORT) {
+      wb::upd::abortUpdate();
+      status = BL_OK;
+    }
+    uint8_t a[6] = {type, status};
+    memcpy(a + 2, &next, 4);
+    usbSendFrame(USB_ODESC_ACK, a, sizeof(a));
   } else if (type == USB_BTN_MAP_GET) {
     usbSendFrame(USB_BTN_MAP, btnMap, sizeof(btnMap));
   } else if (type == USB_BTN_MAP_SET) {
@@ -294,15 +463,14 @@ void handleUsbFrame(uint8_t type, const uint8_t* payload, uint8_t len) {
   }
 }
 
-void pollUsb() {
-  static enum { WAIT_SYNC0, WAIT_SYNC1, READ_TYPE, READ_LEN, READ_PAYLOAD, READ_CHECKSUM } state = WAIT_SYNC0;
-  static uint8_t type, len, idx, sum;
-  static uint8_t payload[255];
-  static unsigned long lastByteMs = 0;
-  if (state != WAIT_SYNC0 && millis() - lastByteMs > 100) state = WAIT_SYNC0;
-  while (USBSerial.available()) {
-    uint8_t b = USBSerial.read();
-    cdcBytesIn++;
+struct FrameParser {
+  enum { WAIT_SYNC0, WAIT_SYNC1, READ_TYPE, READ_LEN, READ_PAYLOAD, READ_CHECKSUM } state = WAIT_SYNC0;
+  uint8_t type = 0, len = 0, idx = 0, sum = 0;
+  uint8_t payload[255];
+  unsigned long lastByteMs = 0;
+
+  bool feed(uint8_t b) {   // true once a whole frame with a good checksum is in
+    if (state != WAIT_SYNC0 && millis() - lastByteMs > 100) state = WAIT_SYNC0;
     lastByteMs = millis();
     switch (state) {
       case WAIT_SYNC0: if (b == USB_SYNC0) state = WAIT_SYNC1; break;
@@ -317,18 +485,44 @@ void pollUsb() {
         if (idx >= len) state = READ_CHECKSUM;
         break;
       case READ_CHECKSUM:
-        if (b == sum) {
-          cdcFramesIn++;
-          handleUsbFrame(type, payload, len);
-        }
         state = WAIT_SYNC0;
-        break;
+        return b == sum;
+    }
+    return false;
+  }
+};
+FrameParser cdcParser, hidParser;
+
+void pollUsb() {
+  while (USBSerial.available()) {
+    uint8_t b = USBSerial.read();
+    cdcBytesIn++;
+    cdcLastInMs = millis();
+    if (cdcParser.feed(b)) {
+      cdcFramesIn++;
+      replyOnHid = false;
+      handleUsbFrame(cdcParser.type, cdcParser.payload, cdcParser.len);
+    }
+  }
+  uint8_t buf[256];
+  size_t n;
+  while ((n = Wheel.readVolgas(buf, sizeof(buf))) > 0) {
+    for (size_t i = 0; i < n; i++) {
+      if (hidParser.feed(buf[i])) {
+        hidFramesIn++;
+        replyOnHid = true;
+        volgasHidMs = millis();
+        handleUsbFrame(hidParser.type, hidParser.payload, hidParser.len);
+      }
     }
   }
   flushDash();
 }
 
 void setup() {
+  // The 2 s debug report (~700 bytes at 115200 baud) blocked the loop ~58 ms with the default small TX buffer:
+  // no steering reports or USB handling meanwhile - felt in game as micro drop-outs every 2 s (2026-12-01).
+  Serial.setTxBufferSize(4096);
   Serial.begin(115200);
   rxQueue = xQueueCreate(16, sizeof(RxPacket));
 
@@ -343,9 +537,17 @@ void setup() {
   Serial.printf("hub %s on channel %d\n", WiFi.macAddress().c_str(), LINK_CHANNEL);
 
   USB.manufacturerName("Sim Rig");
-  USB.productName("Volgas VG15");
+  USB.productName(HUB_PRODUCT_NAME);
   Wheel.begin();
   wb::begin();
+  usbdiag::begin();
+  USBSerial.onEvent(ARDUINO_USB_CDC_RX_OVERFLOW_EVENT, onCdcEvent);
+  // A fast slider drag overloaded the USB serial (2026-11-30): the 64-byte send buffer filled, each write
+  // blocked for the default 250 ms, the loop stopped reading, the 256-byte receive buffer overflowed - and
+  // once it locked up for good. Bigger receive buffer; a write gives up after a few ms (a cut-off frame
+  // fails its checksum on the PC and is simply dropped).
+  USBSerial.setRxBufferSize(2048);
+  USBSerial.setTxTimeoutMs(5);
   USBSerial.begin(115200);
   USBSerial.enableReboot(true);   // 1200 bps touch -> bootloader, for arduino-cli UploadMode=cdc
   USB.begin();
@@ -353,15 +555,41 @@ void setup() {
 
 void loop() {
   unsigned long now = millis();
+  cfg::saveWhenIdle(prefs);
+  usbdiag::poll(!replyOnHid && volgasOnSerial() && cdcLastShortMs > cdcLastGoodMs);
+
+  // The capture over the debug port too (when the native USB isn't plugged in): 'c' starts it, and once
+  // finished it prints CSV lines (pos,vel,lockvel,spring,damp,torque,fresh) between "capture begin/end".
+  static bool capturePrintPending = false;
+  int debugCmd = Serial.available() ? Serial.read() : -1;
+  if (debugCmd == 'c') {
+    wb::startCapture();
+    capturePrintPending = true;
+  }
+  if (debugCmd == 'u' || debugCmd == 'U') usbdiag::testCmd = debugCmd;   // test the USB recovery (usb_diag.h)
+  if (capturePrintPending && wb::captureDone()) {
+    capturePrintPending = false;
+    Serial.println("capture begin");
+    for (int i = 0; i < wb::CAPTURE_N; i++) {
+      const wb::CaptureSample& s = wb::capture[i];
+      Serial.printf("%.4f,%.2f,%.2f,%.4f,%.4f,%.4f,%u\n", s.posDeg, s.velDegS, s.lockVelDegS, s.springNm, s.dampNm,
+                    s.torqueNm, s.fresh);
+    }
+    Serial.println("capture end");
+  }
 
   RxPacket p;
   while (xQueueReceive(rxQueue, &p, 0) == pdTRUE) handlePacket(p);
 
-  bool wheelLinked = wheelKnown && now - lastWheelMs < LINK_WHEEL_TIMEOUT_MS;
+  // millis() now, not the loop's `now`: a packet handled above stamps lastWheelMs later than `now` whenever the
+  // clock ticked during the loop, and `now - lastWheelMs` then wrapped to ~49 days -> "lost" -> every button released
+  // until the next packet 50 ms later. That was the button flicker since the FFB moved onto the hub (2026-12-05).
+  bool wheelLinked = wheelKnown && millis() - lastWheelMs < LINK_WHEEL_TIMEOUT_MS;
   if (!wheelLinked) rawButtons = 0;   // never leave a button held on a lost link
   wheelButtons = mapButtons(rawButtons);
 
   wb::Status base = wb::status();
+  usbdiag::noteTorque(base.torque);
   int16_t steer = 0;
   if (base.state == wb::RUNNING) {
     float x = STEERING_DIRECTION * base.pos / (cfg::get().rangeDeg / 720.0f) * 32767.0f;
@@ -372,8 +600,21 @@ void loop() {
   static unsigned long sentMs = 0;
   static uint32_t loops = 0, hidSends = 0, hidFails = 0;
   loops++;
-  if (wheelButtons != sentButtons || steer != sentSteer) {
+  // Steering at most every HID_MIN_GAP_US (buttons go at once): every loop made a heavy USB load together with
+  // the serial traffic, and TinyUSB's interrupt handler hung (interrupt watchdog reset, 2026-12-01).
+  static unsigned long sentUs = 0, lastLoopUs = 0, steerWaitSince = 0;
+  unsigned long loopUs = micros();
+  if (lastLoopUs && loopUs - lastLoopUs > maxLoopGapUs) maxLoopGapUs = loopUs - lastLoopUs;
+  lastLoopUs = loopUs;
+  if (steer != sentSteer && !steerWaitSince) steerWaitSince = loopUs;
+  bool steerDue = steer != sentSteer && micros() - sentUs >= HID_MIN_GAP_US;
+  if (wheelButtons != sentButtons || steerDue) {
     if (Wheel.send(wheelButtons, steer)) {
+      sentUs = micros();
+      if (steerWaitSince) {
+        maxSteerWaitUs = max(maxSteerWaitUs, sentUs - steerWaitSince);
+        steerWaitSince = 0;
+      }
       sentButtons = wheelButtons;
       sentSteer = steer;
       sentMs = now;
@@ -391,7 +632,9 @@ void loop() {
   if (rawButtons != pushedRaw || wheelButtons != pushedMapped) {
     pushedRaw = rawButtons;
     pushedMapped = wheelButtons;
-    if (USBSerial) {
+    // Not gated on USBSerial (its "connected" flag depends on how Windows set DTR/RTS): whenever there's room,
+    // so Volgas can rely on these and poll only now and then.
+    if (replyOnHid ? now - volgasHidMs < 3000 : cdcRoom() >= 13) {
       uint8_t b[8];
       memcpy(b, &rawButtons, 4);
       memcpy(b + 4, &wheelButtons, 4);
@@ -402,6 +645,7 @@ void loop() {
   // Volgas -> hub: dash frames go on to the wheel, update commands are relayed.
   uint32_t outBefore = packetsOut;
   pollUsb();
+  flushVolgasHid();
   static unsigned long lastToWheelMs = 0;
   if (packetsOut != outBefore) lastToWheelMs = now;
   if (wheelKnown && now - lastToWheelMs >= LINK_HEARTBEAT_MS) {
@@ -415,18 +659,40 @@ void loop() {
     Serial.printf("wheel %s  rssi %d dBm  in %lu  out %lu  send errors %lu  buttons %08lX\n",
                   wheelLinked ? "linked" : "lost", lastRssi, (unsigned long)packetsIn, (unsigned long)packetsOut,
                   (unsigned long)sendErrors, (unsigned long)wheelButtons);
-    Serial.printf("wheelbase state %d%s  pos %.3f turns  steer %d  torque %.3f Nm  ffb %02X  cycles %lu  failed reads %lu\n",
+    Serial.printf("wheelbase state %d%s  pos %.3f turns  steer %d  torque %.3f Nm  ffb %02X  cycles %lu  missed positions %lu  CAN frames %lu bus-offs %lu\n",
                   base.state, base.armed ? " armed" : "", base.pos, steer, base.torque, ffb::stateBits(),
-                  (unsigned long)base.cycles, (unsigned long)base.failedReads);
+                  (unsigned long)base.cycles, (unsigned long)base.failedReads, (unsigned long)base.canFrames,
+                  (unsigned long)base.canBusOffs);
+    Serial.printf("temperatures: ODESC FETs %.1f C  motor %.1f C  (nan = unknown)  hub up %lu s\n", base.fetTemp,
+                  base.motorTemp, now / 1000);
     if (base.armed)
-      Serial.printf("motor: max torque %.2f Nm -> limit asked %.1f A, ODESC limit %.1f A, Iq asked %.2f A, measured %.2f A, vbus %.2f V\n",
-                    cfg::maxTorqueNm(), cfg::currentLimitA(), base.currentLimit, base.iqSetpoint, base.iqMeasured,
-                    base.vbus);
+      Serial.printf("motor: max torque %.2f Nm -> current limit %.1f A, Iq asked %.2f A, measured %.2f A, vbus %.2f V\n",
+                    cfg::maxTorqueNm(), base.currentLimit, base.iqSetpoint, base.iqMeasured, base.vbus);
     Serial.printf("hub loop %lu/2s  steering reports sent %lu  failed %lu\n", (unsigned long)loops,
                   (unsigned long)hidSends, (unsigned long)hidFails);
-    Serial.printf("usb serial: in %lu bytes / %lu frames, out %lu frames (%lu short), write room %d, open %d\n",
+    Serial.printf("usb serial: in %lu bytes / %lu frames, out %lu frames (%lu short), write room %d, open %d, dtr %d, "
+                  "writes without dtr %lu\n",
                   (unsigned long)cdcBytesIn, (unsigned long)cdcFramesIn, (unsigned long)cdcFramesOut,
-                  (unsigned long)cdcShortWrites, USBSerial.availableForWrite(), (int)(bool)USBSerial);
+                  (unsigned long)cdcShortWrites, cdcRoom(), (int)(bool)USBSerial, (int)tud_cdc_n_connected(0),
+                  (unsigned long)cdcDtrLostWrites);
+    Serial.printf("volgas link: %s  game controller in %lu frames, out %lu reports, queued %u bytes, dropped %lu out / %lu in\n",
+                  replyOnHid ? "game controller" : "usb serial", (unsigned long)hidFramesIn,
+                  (unsigned long)hidReportsOut, (unsigned)hidTxLen, (unsigned long)hidTxDropped,
+                  (unsigned long)Wheel.volgasRxDropped);
+    hidFramesIn = hidReportsOut = 0;
+    wb::Status d = wb::takeDiag();
+    Serial.printf("worst 2s: no new position for %lu cycles, torque frames not sent %lu, motor loop gap %lu us, "
+                  "hub loop gap %lu us, steering change waited %lu us\n",
+                  (unsigned long)d.maxStaleRun, (unsigned long)d.torqueTxFails, (unsigned long)d.maxCycleGapUs,
+                  maxLoopGapUs, maxSteerWaitUs);
+    maxLoopGapUs = maxSteerWaitUs = 0;
+    Serial.printf("usb unsticks %lu (cut-off packets %lu), reconnects %lu, game controller send fails %lu\n",
+                  (unsigned long)usbdiag::unsticks, (unsigned long)usbdiag::watcherFixes,
+                  (unsigned long)usbdiag::recoveries, (unsigned long)usbdiag::fails);
+    Serial.printf("usb diag: rx overflows %lu, last byte in %lu ms ago, slowest write %lu ms, flash saves %lu (last %lu ms ago)\n",
+                  (unsigned long)cdcRxOverflows, millis() - cdcLastInMs, cdcMaxWriteMs, (unsigned long)cfg::saves,
+                  cfg::saves ? now - cfg::lastSaveMs : 0UL);
+    cdcMaxWriteMs = 0;
     cdcBytesIn = cdcFramesIn = cdcFramesOut = cdcShortWrites = 0;
     loops = hidSends = hidFails = 0;
     packetsIn = packetsOut = sendErrors = 0;

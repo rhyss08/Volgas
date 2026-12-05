@@ -19,8 +19,7 @@
 // direction from the Set Effect report, and a positive one turns the wheel right (rFactor 2
 // showed OpenFFBoard's opposite sign pulling into corners, 2026-11-30).
 // The lock (end stop at +- half the steering range) works whenever forces are on, game or not
-// (user, 2026-11-30: it first only worked during a game). The motor is only switched on while an
-// effect plays or the wheel is near or past the lock, so it is silent otherwise (wantsMotor()).
+// (user, 2026-11-30: it first only worked during a game). The motor is on whenever forces are on (wantsMotor()).
 
 namespace ffb {
 
@@ -40,15 +39,57 @@ enum : uint8_t {
 };
 
 const uint16_t INFINITE = 0xFFFF;
+// Sign of the game's directional effects (constant, ramp, periodic). +1 made rFactor 2 feel right but Forza
+// reversed; the user trusts Forza (rF2 also needed flipping on FFBeast), so -1 (2026-12-01). Conditions
+// (spring/damper/friction/inertia) act on position/speed and aren't affected.
+const float GAME_FORCE_SIGN = -1;
 const float FULL = 32767.0f;
 const float SPEED_FULL_DEG_S = 360;     // damper/friction metric reaches full scale at 1 turn/s
 const float ACCEL_FULL_DEG_S2 = 3600;   // inertia metric full scale
 const float FRICTION_RAMP = 0.05f;      // friction builds up over the first 5% of full speed
-const float LOCK_FULL_DEG = 5;          // lock force reaches full scale 5 deg past the lock
-const float LOCK_DAMPING = 2.0f;        // extra lock force per deg/s moving outwards
-const uint32_t IDLE_AFTER_MS = 1000;    // motor off this long after the last effect stopped
-const float LOCK_ARM_BEFORE_DEG = 10;   // motor on this close to the lock
-const uint32_t LOCK_HOLD_MS = 500;      // and kept on this long after leaving that zone
+// Feel settings: full-scale values at 100 % (forces in units of the max torque).
+const uint32_t IDLE_AFTER_MS = 1000;     // the centring spring takes over this long after the game's last effect
+const float FEEL_VEL_FILTER_HZ = 30;     // the speed filter's cutoff when the wheel moves fast
+const float VEL_FILTER_MIN_HZ = 2;       // ... and when it's (nearly) still
+const float VEL_FILTER_BETA = 0.3f;      // Hz added per deg/s: 30 Hz from ~93 deg/s up
+const float GAME_FORCE_FILTER_HZ = 120;  // reconstruction filter on the game's force (not the lock)
+const float FRICTION_FULL = 0.2f;        // 100 % friction = 20 % of the max torque
+const float FRICTION_RAMP_DEG_S = 15;    // friction fades in over this speed (no flip-flop around standstill)
+const float INERTIA_GAIN = 0.3f;         // 100 % inertia = 30 % of the max torque per ACCEL_FULL_DEG_S2
+const float SPEED_DAMPING_FULL_KPH = 200;   // speed damping reaches its setting at this car speed
+const float CENTRING_FULL = 0.5f;        // 100 % centring = 50 % of the max torque at the lock
+const float SMOOTHING_FASTEST_NM_S = 500;
+const float SMOOTHING_SLOWEST_NM_S = 10;
+const float MAX_SPEED_BRAKE_NM_PER_DEGS = 0.02f;   // brake per deg/s above the max wheel speed
+// Lock (its strength is the lock strength setting, WheelSettings::lockCNm). At 10 Nm over 5 deg it buzzed hard: the encoder's
+// 0.125 deg steps made each flicker a big force step and a huge damping kick. So the stiffness and damping
+// are absolute values (those that were fine at ~5 Nm), the full lock force builds further in, and the damping
+// uses a filtered speed.
+// User (2026-12-01): more aggressive spring-back, without oscillation: stiffer, heavier going in,
+// lighter coming back out (some kept, or it bounces across to the other lock).
+const float LOCK_NM_PER_DEG = 1.5f;     // spring: 10 Nm is reached ~7 deg past the lock
+const float LOCK_DAMPING_OUT_NM_PER_DEGS = 0.05f;   // pushing further past the lock
+// The lock pushing the wheel back (user prefers 0.015; 0.03 didn't stop the vibration at the lock).
+const float LOCK_DAMPING_IN_NM_PER_DEGS = 0.015f;
+// Measured holding the wheel just past the lock (2026-12-01): the angle stepped between encoder counts
+// (0.125 deg) and the lock force swung +0.1..-1.7 Nm, nearly all from the damping reacting to that
+// stepping as speed (and the in/out split rectified it). Speeds below this don't count for the lock damping.
+// 1 kHz capture holding the lock (2026-12-01): the wheel bounced ~0.25 deg at 15-16 Hz, all the force
+// wobble from the spring and the damping exactly zero - the bounce's speed (~7-12 deg/s) sat inside the
+// 30 deg/s deadband that had been added against encoder-step kicks. So no deadband: slow movements get a
+// symmetric damping (symmetric, so speed noise can't be rectified by the in/out split); above this speed
+// the in/out split gives the feel (heavy going in, lively coming back).
+const float LOCK_SLOW_DEG_S = 40;
+// With the slow damping the bounce stayed: 0.25 deg = exactly 2 encoder counts at 19-20 Hz, a resolution limit
+// cycle (each count crossed steps the spring force ~0.13 Nm). The spring works from a smoothed position.
+const float LOCK_POS_FILTER_HZ = 15;
+const float LOCK_DAMPING_SLOW_NM_PER_DEGS = 0.02f;
+// The spring builds up progressively over the first degrees past the lock (user, 2026-12-01: "the last 2
+// degrees progressively stronger"), reaching LOCK_NM_PER_DEG at LOCK_RAMP_DEG; that's also where the wheel
+// is held, so the encoder's count stepping there makes smaller force steps.
+const float LOCK_RAMP_DEG = 3;   // 2 was "so much better" but still vibrated a little
+const float LOCK_VEL_FILTER_HZ = 30;
+const float LOCK_FADE_DEG = 5;          // the game's outward force fades to 0 over this far past the lock
 
 struct Condition {
   int16_t cpOffset = 0, posCoeff = 0, negCoeff = 0;
@@ -78,7 +119,6 @@ static uint8_t blockIndex = 0, blockStatus = 1;
 static volatile bool stateDirty = true;
 static volatile bool motorWanted = false;
 static volatile bool anyPlaying = false;
-static uint32_t lastPlayingMs = 0;
 static float accelFiltered = 0, lastVel = 0;
 
 static inline uint16_t u16(const uint8_t* p) { return p[0] | (p[1] << 8); }
@@ -116,6 +156,7 @@ static void handle(uint8_t id, const uint8_t* d, uint16_t len) {
       uint16_t dirX = len >= 15 ? u16(d + 13) : 0;
       if (axes & 0x02) e->direction = sinf(2 * PI * dirX / 36000.0f);
       else e->direction = (axes & 0x01) ? (dirX - 18000.0f) / 18000.0f : 0;
+      e->direction *= GAME_FORCE_SIGN;
       if (!active) active = true;
       stateDirty = true;
       break;
@@ -279,6 +320,20 @@ inline bool takeStateDirty() {
 
 inline bool wantsMotor() { return motorWanted; }
 
+static volatile uint32_t lastPlayingMs = 0;
+// signed: the motor task can stamp lastPlayingMs a hair after this millis() read, which unsigned would turn into ~49 days
+inline bool gameIdleFor(uint32_t ms) { return (int32_t)(millis() - lastPlayingMs) >= (int32_t)ms; }
+
+// Every effect cleared, as the game's own PID reset does: used when the hub reconnects its USB (usb_diag.h), so a
+// force doesn't stay on while the game can't reach the wheel.
+inline void resetEffects() {
+  xSemaphoreTake(mutex, portMAX_DELAY);
+  for (auto& o : effects) o = Effect();
+  paused = false;
+  stateDirty = true;
+  xSemaphoreGive(mutex);
+}
+
 static float envelopeMagnitude(const Effect& e, uint32_t elapsed) {
   if (!e.envelope || e.duration == INFINITE) return e.magnitude;
   float mag = fabsf(e.magnitude);
@@ -296,6 +351,9 @@ static float conditionForce(const Condition& c, float metric) {
   return constrain(coeff * m, -(float)c.negSat, (float)c.posSat);
 }
 
+// Diagnostics for the 1 kHz capture (wheelbase.h): the lock's last spring and damping parts, its filtered speed.
+static float dbgSpringNm = 0, dbgDampNm = 0, dbgLockVel = 0;
+
 static float lowpass(float& state, float in, float hz, float dt) {
   float a = 1 - expf(-2 * PI * hz * dt);
   state += a * (in - state);
@@ -309,6 +367,16 @@ inline float computeTorque(float posDeg, float velDegS, float dt) {
   WheelSettings ws = cfg::get();
   float half = ws.rangeDeg / 2.0f;
   float posMetric = constrain(posDeg / half * FULL, -FULL, FULL);
+  // Everything speed- or acceleration-based works from a filtered speed: the raw one carries the encoder's
+  // 0.125 deg steps, which the damping (at 100 %) turned into ~2 Nm kicks felt as vibration whenever the wheel
+  // moved a little (user, 2026-12-01). 30 Hz is far above how fast a wheel is turned.
+  // Adaptive (1-euro style) cutoff: a 1 kHz capture (2026-12-01) showed the damping wobbling at the rate the
+  // wheel crossed encoder counts (16 Hz at ~2 deg/s) - slower than a fixed 30 Hz filter, so it got through.
+  // Slow: heavy smoothing (the speed-based forces are tiny there anyway); fast: up to FEEL_VEL_FILTER_HZ.
+  static float filtVel = 0;
+  float rawVel = velDegS;
+  float cutoff = constrain(VEL_FILTER_MIN_HZ + VEL_FILTER_BETA * fabsf(filtVel), VEL_FILTER_MIN_HZ, FEEL_VEL_FILTER_HZ);
+  velDegS = lowpass(filtVel, rawVel, cutoff, dt);
   float speedMetric = velDegS / SPEED_FULL_DEG_S * FULL;
   float accel = dt > 0 ? (velDegS - lastVel) / dt : 0;
   lastVel = velDegS;
@@ -383,33 +451,89 @@ inline float computeTorque(float posDeg, float velDegS, float dt) {
       }
       total *= deviceGain / 255.0f * ws.strength / 100.0f;
     }
-    if (playing) lastPlayingMs = now;
     anyPlaying = playing;
     lastEffects = total;
     lastPlaying = playing;
     xSemaphoreGive(mutex);
   }
 
-  // The lock works whenever forces are on, with or without a game. The motor is switched on a little
-  // before it (switching on takes ~60 ms) and stays on briefly after, so it doesn't flicker at the edge.
-  static uint32_t nearLockMs = 0;
-  static bool beenNearLock = false;
-  if (fabsf(posDeg) > half - LOCK_ARM_BEFORE_DEG) {
-    nearLockMs = now;
-    beenNearLock = true;
+  if (playing) lastPlayingMs = now;
+  bool gameForces = playing || now - lastPlayingMs < IDLE_AFTER_MS;
+
+  // Small-force boost (on the game's forces only): out = |in|^g with g from 1 (off) down to 0.5.
+  if (ws.smallForceBoost && total != 0) {
+    float x = min(1.0f, fabsf(total) / FULL);
+    float g = 1 - 0.5f * ws.smallForceBoost / 100.0f;
+    total = (total > 0 ? 1 : -1) * powf(x, g) * FULL;
   }
-  if (fabsf(posDeg) > half) {
-    float excess = fabsf(posDeg) - half;
-    float outward = posDeg > 0 ? max(velDegS, 0.0f) : max(-velDegS, 0.0f);
-    float f = min(FULL, excess / LOCK_FULL_DEG * FULL + outward * LOCK_DAMPING * FULL / SPEED_FULL_DEG_S);
-    total += posDeg > 0 ? -f : f;
-  }
-  bool gameWants = active && !paused && (playing || now - lastPlayingMs < IDLE_AFTER_MS);
-  motorWanted = ws.enabled && (gameWants || (beenNearLock && now - nearLockMs < LOCK_HOLD_MS));
-  if (!ws.enabled) total = 0;
+
+  // The motor stays on whenever forces are on: switching it on near the lock was felt as a notch
+  // (user, 2026-11-30); the hum while on was made quieter with ODrive's current bandwidth 100.
+  motorWanted = ws.enabled;
+  if (!ws.enabled) return 0;
   if (motorWanted && ws.damping) total -= ws.damping / 100.0f * velDegS / SPEED_FULL_DEG_S * FULL;
-  total = constrain(total, -FULL, FULL);
-  return total / FULL * ws.maxTorqueCNm / 100.0f;
+
+  // Feel settings (wheel_config.h). Friction and speed damping use a filtered speed: the raw one carries the
+  // encoder's count stepping, which flipped speed-based forces back and forth at the lock.
+  float feelVel = velDegS;   // already filtered (top of computeTorque)
+  if (ws.friction) total -= ws.friction / 100.0f * FRICTION_FULL * FULL * tanhf(feelVel / FRICTION_RAMP_DEG_S);
+  if (ws.inertia) total -= ws.inertia / 100.0f * INERTIA_GAIN * accelMetric;
+  if (ws.speedDamping)
+    total -= ws.speedDamping / 100.0f * min(1.0f, cfg::carSpeed() / SPEED_DAMPING_FULL_KPH) * feelVel /
+             SPEED_FULL_DEG_S * FULL;
+  if (ws.centring && !gameForces) total -= ws.centring / 100.0f * CENTRING_FULL * posMetric;
+
+  // Past the lock: a spring plus damping against any movement, so the wheel comes back out slowly
+  // instead of being thrown back across the range (damping only outwards bounced it lock to lock).
+  // The lock has its own strength (the lock strength setting, not the max torque), and the game's force
+  // pushing further out fades to nothing over LOCK_FADE_DEG, so a game can't push through the lock.
+  static float lockVel = 0, lockPos = 0;
+  lowpass(lockVel, rawVel, LOCK_VEL_FILTER_HZ, dt);   // the lock was tuned with its own single filter
+  lowpass(lockPos, posDeg, LOCK_POS_FILTER_HZ, dt);
+  float lockMax = ws.lockCNm / 100.0f;
+  float lockNm = 0;
+  dbgSpringNm = dbgDampNm = 0;
+  dbgLockVel = lockVel;
+  if (fabsf(posDeg) > half) {
+    float excess = max(0.0f, fabsf(lockPos) - half);   // the spring: from the smoothed position
+    // quadratic up to LOCK_RAMP_DEG, then straight on at full stiffness (force and slope both continuous)
+    float spring = excess < LOCK_RAMP_DEG ? LOCK_NM_PER_DEG * excess * excess / (2 * LOCK_RAMP_DEG)
+                                          : LOCK_NM_PER_DEG * (excess - LOCK_RAMP_DEG / 2);
+    spring = min(lockMax, spring);
+    // Damping force: symmetric up to LOCK_SLOW_DEG_S, then the in/out split for the speed above it.
+    bool goingOut = posDeg > 0 ? lockVel > 0 : lockVel < 0;
+    float speed = fabsf(lockVel);
+    float slow = min(speed, LOCK_SLOW_DEG_S) * LOCK_DAMPING_SLOW_NM_PER_DEGS;
+    float fast = max(0.0f, speed - LOCK_SLOW_DEG_S) * (goingOut ? LOCK_DAMPING_OUT_NM_PER_DEGS : LOCK_DAMPING_IN_NM_PER_DEGS);
+    dbgSpringNm = posDeg > 0 ? -spring : spring;
+    dbgDampNm = lockVel > 0 ? -(slow + fast) : slow + fast;
+    lockNm = constrain(dbgSpringNm + dbgDampNm, -lockMax, lockMax);
+    bool outward = posDeg > 0 ? total > 0 : total < 0;
+    if (outward) total *= max(0.0f, 1 - excess / LOCK_FADE_DEG);
+  }
+  float gameNm = constrain(total, -FULL, FULL) / FULL * ws.maxTorqueCNm / 100.0f;
+  // Reconstruction: games update their forces 60-400 times a second, in steps; a gentle low-pass rounds the
+  // step edges off (like Simucube's reconstruction filter). Kerbs/road texture (~20-60 Hz) pass. Not the lock.
+  static float reconNm = 0;
+  gameNm = lowpass(reconNm, gameNm, GAME_FORCE_FILTER_HZ, dt);
+
+  // Smoothing: the game's part (not the lock) may change at most this fast; from 500 Nm/s at 1 % to 10 at 100 %.
+  static float smoothedNm = 0;
+  if (ws.smoothing && dt > 0) {
+    float rate = SMOOTHING_FASTEST_NM_S * powf(SMOOTHING_SLOWEST_NM_S / SMOOTHING_FASTEST_NM_S, ws.smoothing / 100.0f);
+    smoothedNm += constrain(gameNm - smoothedNm, -rate * dt, rate * dt);
+    gameNm = smoothedNm;
+  } else {
+    smoothedNm = gameNm;
+  }
+
+  // Max wheel speed: brake whatever spins faster than it (e.g. let go mid-slide).
+  float brakeNm = 0;
+  if (ws.maxSpeedDegS && fabsf(velDegS) > ws.maxSpeedDegS)
+    brakeNm = (velDegS > 0 ? -1 : 1) * (fabsf(velDegS) - ws.maxSpeedDegS) * MAX_SPEED_BRAKE_NM_PER_DEGS;
+
+  float limit = cfg::outputLimitNm();
+  return constrain(gameNm + lockNm + brakeNm, -limit, limit);
 }
 
 }  // namespace ffb

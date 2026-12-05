@@ -44,6 +44,7 @@ import serial
 import serial.tools.list_ports
 
 from volgas_forza_telemetry import ForzaUDPReader
+from volgas_hub_hid import HubHidPort, find_hub_hid, is_hid_port
 from volgas_wheel_ota import (FrameReader, USB_WHEEL_INFO, USB_WHEEL_STATUS, USB_BTN_MAP_GET, USB_BTN_MAP_SET,
                               USB_BTN_MAP, USB_BUTTONS, USB_WB_GET, USB_WB_STATUS)
 
@@ -97,14 +98,24 @@ RF2_RETRY_PERIOD_S = 2   # how often to retry opening rF2's shared memory while 
 FIRST_SHOWN_LAP = 1
 HUB_POLL_S = 0.002          # how often the hub's USB port is serviced between telemetry frames
 HUB_STATUS_PERIOD_S = 1.0   # how often a port that hasn't answered yet is asked for the wheel's status
-HUB_BUTTON_POLL_S = 0.01    # once it's a known hub: how often it's asked (the answer carries the buttons). The hub's
-                            # own button pushes can't be relied on: it only sends them while its core thinks the port
-                            # is open, which depends on how Windows toggled DTR/RTS when opening it.
+HUB_BUTTON_POLL_S = 0.1     # once it's a known hub: how often it's asked (the answer carries the buttons). Only a
+                            # backup: the hub pushes every button change (USB_BUTTONS). Was 10 ms; together with the
+                            # wheelbase polling and the steering reports that load crashed the hub's USB driver
+                            # (TinyUSB dcd_dwc2 interrupt watchdog, 2026-12-01).
 HUB_STATUS_STALE_S = 4.0    # no answer for this long -> not a hub (or the hub is gone)
-HUB_WHEELBASE_POLL_S = 0.02  # once it's a known hub: how often it's asked for the wheelbase (angle for the wheel photo)
+HUB_WHEELBASE_POLL_S = 0.05  # once it's a known hub: how often it's asked for the wheelbase (angle for the wheel photo)
+HUB_SILENT_REOPEN_S = 3.0    # a hub that answered on this connection and then went quiet this long: reopen the port.
+                             # The hub lost Windows' DTR flag with the port still open and wrote nothing until Volgas
+                             # reopened it (2026-12-01 20:56, 14 min); reopening sends DTR again.
 # USB_WB_STATUS: range deg, strength %, damping %, max torque 1/100 Nm, forces on, state, motor on, angle deg,
 # torque Nm, PID state bits, errors (board, axis, motor, encoder, controller)
 HUB_WB_STATUS_FMT = "<HBBHBBBffBiiiii"
+# ... then uint16 lock strength 1/100 Nm, then the feel settings (hub_s3 WheelSettings): friction, inertia, speed
+# damping, small-force boost, smoothing, centring %, max wheel speed deg/s (0 = off)
+HUB_WB_FEEL_FMT = "<BBBBBBH"
+HUB_WB_FEEL_KEYS = ("friction", "inertia", "speed_damping", "small_force_boost", "smoothing", "centring",
+                    "max_speed")
+HUB_TEMP_UNKNOWN = -32768   # then int16 ODESC FET and motor temperature, 1/10 degC (hub_s3 sendWheelbaseStatus)
 HUB_WB_KEYS = ("range", "strength", "damping", "max_torque_cnm", "enabled", "state", "motor_on", "angle", "torque",
                "ffb_bits", "board_err", "axis_err", "motor_err", "encoder_err", "controller_err")
 
@@ -137,6 +148,10 @@ def send_time_sync_burst(ser, stop_event, count=3, gap_s=0.3):
 
 
 log = logging.getLogger(__name__)
+
+
+class HubSilent(Exception):
+    """The hub stopped answering on an open port (see HUB_SILENT_REOPEN_S)."""
 
 
 class DashBridge:
@@ -174,6 +189,7 @@ class DashBridge:
         self._pause_req = threading.Event()
         self._paused_ack = threading.Event()
         self._last_status_request = -1e9
+        self._last_hub_frame = None   # time.monotonic() of the hub's last frame on this connection
 
     @property
     def is_hub(self):
@@ -183,6 +199,9 @@ class DashBridge:
     def _service_hub(self, ser, hub_reader):
         """Ask the hub for the wheel's status when due, write the frames queued
         for the hub and handle whatever it has sent."""
+        last = self._last_hub_frame
+        if last is not None and time.monotonic() - last > HUB_SILENT_REOPEN_S:
+            raise HubSilent(f"the hub stopped answering for {HUB_SILENT_REOPEN_S:g} s")
         now = time.perf_counter()   # time.monotonic() only ticks every 15.6 ms on Windows
         if now - self._last_status_request >= (HUB_BUTTON_POLL_S if self.is_hub else HUB_STATUS_PERIOD_S):
             self._last_status_request = now
@@ -206,6 +225,7 @@ class DashBridge:
 
     def _on_hub_frame(self, msg_type, payload):
         now = time.monotonic()
+        self._last_hub_frame = now
         if msg_type == USB_WHEEL_STATUS and len(payload) >= 6:
             linked, model, fw, buttons, rssi = struct.unpack("<BBHBb", payload[:6])
             self.hub_status = (now, {"linked": bool(linked), "model": model, "fw": fw, "buttons": buttons,
@@ -219,8 +239,18 @@ class DashBridge:
         elif msg_type == USB_BTN_MAP and len(payload) == 32:
             self.hub_btn_map = list(payload)
         elif msg_type == USB_WB_STATUS and len(payload) >= struct.calcsize(HUB_WB_STATUS_FMT):
-            values = struct.unpack_from(HUB_WB_STATUS_FMT, payload)
-            self.hub_wheelbase = (now, dict(zip(HUB_WB_KEYS, values)))
+            values = dict(zip(HUB_WB_KEYS, struct.unpack_from(HUB_WB_STATUS_FMT, payload)))
+            n = struct.calcsize(HUB_WB_STATUS_FMT)
+            # lock strength, 1/100 Nm: added after the first hub firmware (None from an older hub)
+            values["lock_cnm"] = struct.unpack_from("<H", payload, n)[0] if len(payload) >= n + 2 else None
+            # feel settings: added after that (None each from an older hub)
+            feel = struct.unpack_from(HUB_WB_FEEL_FMT, payload, n + 2) if len(payload) >= n + 2 + struct.calcsize(
+                HUB_WB_FEEL_FMT) else (None,) * len(HUB_WB_FEEL_KEYS)
+            values.update(zip(HUB_WB_FEEL_KEYS, feel))
+            off = n + 2 + struct.calcsize(HUB_WB_FEEL_FMT)
+            temps = struct.unpack_from("<hh", payload, off) if len(payload) >= off + 4 else (HUB_TEMP_UNKNOWN,) * 2
+            values["fet_temp"], values["motor_temp"] = (None if t == HUB_TEMP_UNKNOWN else t / 10 for t in temps)
+            self.hub_wheelbase = (now, values)
 
     def pause(self, timeout=5.0):
         """Let go of the serial port (e.g. for a wheel firmware update).
@@ -257,7 +287,9 @@ class DashBridge:
                 self.status_cb("looking for the ESP32-S3 dash...")
                 port = None
                 while port is None and not stop_event.is_set() and not self._pause_req.is_set():
-                    port = find_esp32_port()
+                    # USB serial first: when the hub's sending jams, there it only cuts Volgas off, while on the game
+                    # controller it froze the steering too (2026-12-01); the hub reconnects itself either way
+                    port = find_esp32_port() or find_hub_hid()
                     if port is None:
                         stop_event.wait(2)
                 if stop_event.is_set():
@@ -265,13 +297,14 @@ class DashBridge:
                 if port is None:
                     continue   # paused
 
-                self.status_cb(f"found dash on {port}")
-                ser = serial.Serial(port, 115200, timeout=0.05)
+                self.status_cb("found the hub's game-controller link" if is_hid_port(port) else f"found dash on {port}")
+                ser = HubHidPort(port, timeout=0.05) if is_hid_port(port) else serial.Serial(port, 115200, timeout=0.05)
                 self.connected = True
                 self.connected_at = time.monotonic()
                 self.port = port
                 hub_reader = FrameReader()
                 self._last_status_request = -1e9
+                self._last_hub_frame = None
                 last_map_request = 0.0
                 send_time_sync_burst(ser, stop_event)
                 self.time_synced = True
@@ -441,6 +474,10 @@ class DashBridge:
                             break
                         self._service_hub(ser, hub_reader)
                         time.sleep(min(left, HUB_POLL_S))
+            except HubSilent as e:
+                self.status_cb(f"{e} - reopening the port...")
+                log.info("%s - reopening the port", e)
+                stop_event.wait(0.5)
             except (serial.SerialException, OSError) as e:
                 self.status_cb(f"lost connection to the dash ({e}) - reconnecting...")
                 log.info("dash connection lost: %s", e)

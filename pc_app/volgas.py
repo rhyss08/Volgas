@@ -274,6 +274,15 @@ WB_SLIDER_SPECS = {
     "ProportionalGain": (0, 255),  # undocumented; full uint8
     "AmplifierGain": ((0, "80x"), (1, "40x"), (2, "20x"), (3, "10x")),
     "PowerLimit": (0, 100),
+    "LockStrength": (10, 100),   # hub only: % of its 15 Nm ceiling (volgas_hub_wheelbase.MAX_TORQUE_NM)
+    # Hub only, the feel settings (volgas_hub_wheelbase.FEEL): 0 = off.
+    "Friction": (0, 100),
+    "Inertia": (0, 100),
+    "SpeedDamping": (0, 100),
+    "SmallForceBoost": (0, 100),
+    "Smoothing": (0, 100),
+    "Centring": (0, 100),
+    "MaxWheelSpeed": ((0, "Off"),) + tuple((v, f"{v}°/s") for v in range(360, 1801, 180)),
 }
 # Tab order: these effect rows, the Integrated Spring switch, then the rest.
 WB_EFFECT_KEYS = ("MotionRange", "StaticDampeningStrength", "TotalEffectStrength",
@@ -882,6 +891,14 @@ class VolgasApp:
         self.wb_field_vars = {}
         self.wb_connected = False
         self._wb_kind = None   # "ffbeast" or "hub" while connected (see _wb_worker_loop)
+        self._wb_temps = (None, None)   # the hub's ODESC FET and motor temperature, degC (None = unknown)
+        self._heat_toast = None         # the sticky "getting warm" notice while it's up
+        self._heat_closed_at = None     # (level, temperature) when the user closed it: it returns only above that
+        # VOLGAS_HEAT_DEMO=1: fake ODESC temperatures instead of the hub's, hot for 5 s then cool for 5 s, so the
+        # heat notice shows every 10 s (for checking how it looks)
+        self._heat_demo = os.environ.get("VOLGAS_HEAT_DEMO") == "1"
+        if self._heat_demo:
+            self.root.after(1000, self._heat_demo_step)
 
         # The last values read from (or written to) the wheelbase, kept in
         # volgas_settings.json ("wheelbase": {field: value}) so the page shows
@@ -2309,14 +2326,24 @@ class VolgasApp:
         # The hub's wheelbase (volgas_hub_wheelbase): FFBeast's field names, its own labels.
         hub_rows = [("switch", "ForceEnabled", "FORCES", 1), ("slider", "MotionRange", "STEERING RANGE"),
                     ("slider", "TotalEffectStrength", "STRENGTH"), ("slider", "StaticDampeningStrength", "DAMPING"),
-                    ("slider", "PowerLimit", "MAX TORQUE")]
+                    ("slider", "PowerLimit", "MAX TORQUE"), ("slider", "LockStrength", "LOCK STRENGTH")]
         # A copy of the Main tab's wheel card at the top, centred, filling all
         # the height the settings card below doesn't need. The settings card
         # is packed first (from the bottom) so if the window is short it's the
         # wheel card that gives up height, never the settings. Small
         # requested sizes so this tab doesn't raise the window's minimum size.
-        self._wb_cards = {"ffbeast": self._build_wb_settings_card(parent, ffbeast_rows),
-                          "hub": self._build_wb_settings_card(parent, hub_rows)}
+        # The hub's feel settings (after Fanatec/Moza/Simucube/Logitech, 2026-12-01) on a second card beside
+        # them, so the page doesn't get taller.
+        feel_rows = [("slider", "Friction", "FRICTION"), ("slider", "Inertia", "INERTIA"),
+                     ("slider", "SpeedDamping", "SPEED DAMPING"), ("slider", "SmallForceBoost", "SMALL FORCE BOOST"),
+                     ("slider", "Smoothing", "SMOOTHING"), ("slider", "Centring", "CENTRING SPRING"),
+                     ("slider", "MaxWheelSpeed", "MAX WHEEL SPEED")]
+        hub_frame = tk.Frame(parent, bg=MAIN_BG)
+        self._build_wb_settings_card(hub_frame, hub_rows).pack(side="left", fill="both", expand=True,
+                                                               padx=(0, px(10)))
+        self._build_wb_settings_card(hub_frame, feel_rows).pack(side="left", fill="both", expand=True,
+                                                                padx=(px(10), 0))
+        self._wb_cards = {"ffbeast": self._build_wb_settings_card(parent, ffbeast_rows), "hub": hub_frame}
         shown = self._wb_kind or "hub"
         self._wb_cards[shown].pack(side="bottom", fill="x", padx=px(20), pady=(0, px(20)))
         if shown != "ffbeast":
@@ -2758,7 +2785,7 @@ class VolgasApp:
                 bounds[0], bounds[1] = min(bounds[0], value), max(bounds[1], value)
             if choices:
                 text = dict(choices).get(value, str(value))
-            elif name == "PowerLimit" and self._wb_kind == "hub":
+            elif name in ("PowerLimit", "LockStrength") and self._wb_kind == "hub":
                 text = f"{volgas_hub_wheelbase.power_limit_nm(value):.1f} Nm"
             else:
                 text = f"{value}{unit}"
@@ -3033,10 +3060,8 @@ class VolgasApp:
             text, color = "Wheelbase support couldn't load - see the log", T.STATUS_ERROR
         elif not self.wb_connected:
             text, color = "Looking for the wheelbase...", T.TEXT_SECONDARY
-        elif self._wb_kind == "hub":
-            text, color = "Connected through the hub - changes are saved on the hub", T.STATUS_OK
         else:
-            text, color = "Connected - showing the wheelbase's own settings", T.STATUS_OK
+            text, color = "", T.TEXT_SECONDARY   # connected: nothing to say (user, 2026-12-05)
         self.wb_status_label.config(text=text, fg=color)
         self._wb_save_btn.set_enabled(self.wb_connected)
 
@@ -3115,7 +3140,10 @@ class VolgasApp:
             wb.reset_center()
         elif kind in ("read_settings", "verify"):
             if kind == "verify":
-                self._wb_stop.wait(0.05)  # give the board a moment to apply the write
+                if hasattr(wb, "wait_confirmed"):
+                    wb.wait_confirmed()        # the hub: until a status shows the change (see volgas_hub_wheelbase)
+                else:
+                    self._wb_stop.wait(0.05)  # give the board a moment to apply the write
             settings = {**wb.read_effect_settings(), **wb.read_hardware_settings()}
             if kind == "verify" and settings.get(cmd[1]) != cmd[2]:
                 log.info("wheelbase kept %s=%s, ignoring the write of %s", cmd[1], settings.get(cmd[1]), cmd[2])
@@ -3161,8 +3189,61 @@ class VolgasApp:
             if "ReleaseMajor" in latest_state:   # FFBeast reports its firmware; the hub's is on the hub's own card
                 self._wb_fw = "{ReleaseMajor}.{ReleaseMinor}.{ReleasePatch}".format(**latest_state)
             self._update_main_wheel(latest_state["Position"])
+            if not self._heat_demo:
+                self._show_wb_temps(latest_state.get("FetTemp"), latest_state.get("MotorTemp"))
         if not self._closing:
             self.root.after(8, self._wb_poll)
+
+    def _heat_demo_step(self, hot=True):
+        if self._closing:
+            return
+        self._heat_closed_at = None   # the demo shows it every time, even after a close
+        self._show_wb_temps(85 if hot else 40, None)
+        self.root.after(5000, lambda: self._heat_demo_step(not hot))
+
+    HEAT_RETURN_C = 5   # a closed heat notice comes back once it's this much hotter; it goes once this much cooler
+
+    def _show_wb_temps(self, fet, motor):
+        """A sticky amber notice while the ODESC or the motor is too warm (user, 2026-12-05: only when hot, closable,
+        back if it gets hotter). Nothing is shown otherwise."""
+        H = volgas_hub_wheelbase
+        temps = tuple(None if t is None else round(t) for t in (fet, motor))
+        if temps == self._wb_temps:
+            return
+        self._wb_temps = temps
+        fet, motor = temps
+        level = H.temp_level(fet, motor)
+        if level == "ok":
+            cool = (fet is None or fet <= H.ODESC_WARN_C - self.HEAT_RETURN_C) and                    (motor is None or motor <= H.MOTOR_WARN_C - self.HEAT_RETURN_C)
+            if cool:
+                if self._heat_toast is not None:
+                    self.toaster.close(self._heat_toast)
+                self._heat_toast = self._heat_closed_at = None
+            return
+        what = []
+        if fet is not None and fet >= H.ODESC_WARN_C:
+            what.append(f"the ODESC is at {fet} °C")
+        if motor is not None and motor >= H.MOTOR_WARN_C:
+            what.append(f"the motor is at {motor} °C")
+        if level == "hot":
+            text = f"The wheelbase is very hot: {' and '.join(what)}. Stop and let it cool down, or lower the force."
+        else:
+            text = f"The wheelbase is getting warm: {' and '.join(what)}. Ease off the force or give it a break."
+        worst = max(t for t in temps if t is not None)
+        if self._heat_toast is not None and self.toaster.is_shown(self._heat_toast):
+            self.toaster.update(self._heat_toast, text)
+            return
+        closed = self._heat_closed_at
+        if closed is not None and level == closed[0] and worst < closed[1] + self.HEAT_RETURN_C:
+            return
+        self._heat_closed_at = None
+        log.info("heat notice: %s", text)
+
+        def closed_by_user(level=level):
+            self._heat_toast = None
+            self._heat_closed_at = (level, max(t for t in self._wb_temps if t is not None))
+
+        self._heat_toast = self.toaster.show(text, "warn", sticky=True, on_close=closed_by_user)
 
     def _set_wb_kind(self, kind):
         """Show the Wheelbase page's rows for this kind of wheelbase and let
