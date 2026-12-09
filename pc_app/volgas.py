@@ -117,7 +117,7 @@ WHEELBASE_AVAILABLE = FFBEAST_AVAILABLE or DASH_BRIDGE_AVAILABLE
 
 # Bump on every GitHub Release (tag vX.Y.Z) - the in-app updater will compare
 # this against the latest release's tag.
-VOLGAS_VERSION = "0.4.0"
+VOLGAS_VERSION = "0.4.1"
 
 # In-app updates come from this repo's GitHub Releases: each release carries
 # Volgas.exe plus Volgas.exe.sha256 ("<hash>  Volgas.exe"). See the Settings

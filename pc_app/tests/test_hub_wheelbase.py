@@ -217,10 +217,10 @@ def test_position_comes_from_the_steering_axis_when_it_reports():
     axis = FakeAxis()
     wb = hw.HubWheelbase(b, axis_factory=lambda: axis)
     wb.connect()
-    axis.sample = (time.monotonic(), hw.AXIS_FULL // 2)
+    axis.sample = (time.monotonic(), hw.AXIS_FULL // 2)           # a 1.0 hub: signed X
     assert wb.read_state(timeout_ms=10)["Position"] == 5000      # half the axis = half of one side
     assert wb.read_state(timeout_ms=10) is None                    # nothing new from the axis
-    axis.sample = (time.monotonic() + 0.001, -hw.AXIS_FULL)
+    axis.sample = (time.monotonic() + 0.001, 65536 - hw.AXIS_FULL)   # -32767 as the raw 16 bits
     assert wb.read_state(timeout_ms=10)["Position"] == -10000     # full lock
     wb.close()
     assert axis.stopped
@@ -294,3 +294,11 @@ def test_temperature_levels():
     assert hw.temp_level(hw.ODESC_WARN_C, None) == "warn"
     assert hw.temp_level(40, hw.MOTOR_WARN_C) == "warn"
     assert hw.temp_level(hw.ODESC_HOT_C, 20) == "hot"
+
+
+def test_steering_axis_formats():
+    assert hw.axis_position(0, 0x0100) == 0                     # 1.0 hub: signed
+    assert hw.axis_position(65535 - 32766, 0x0100) == -32767
+    assert hw.axis_position(32768, 0x0101) == 0                 # 1.1 hub: unsigned, centre 32768
+    assert hw.axis_position(1, 0x0101) == -32767
+    assert hw.axis_position(65535, 0x0101) == 32767

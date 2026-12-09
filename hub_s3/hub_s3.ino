@@ -113,7 +113,7 @@ unsigned long maxLoopGapUs = 0, maxSteerWaitUs = 0;   // worst cases per 2 s (hu
 #define USB_HUB_OTA_ABORT 0x5B // PC -> hub
 #define USB_HUB_OTA_ACK   0x5C // hub -> PC: uint8 command, uint8 status (hubota::OK...DONE), uint32 next offset
 // This firmware's version (major << 8 | minor), in USB_WHEEL_STATUS for Volgas's Device updates. Bump per release.
-const uint16_t HUB_FW_VERSION = 0x0100;   // 1.0
+const uint16_t HUB_FW_VERSION = 0x0101;   // 1.1: steering axis unsigned 0..65535 (F1 read the signed one wrong)
 #define USB_WB_STATUS 0x54   // hub -> PC (40 bytes): the settings as above, uint8 state (0 searching, 1 calibrating, 2 running,
                              //            3 fault), uint8 motor on, float angle deg, float torque Nm, uint8 PID state
                              //            bits, int32 errors: board, axis, motor, encoder, controller, uint16 lock strength 1/100 Nm,
@@ -645,7 +645,7 @@ void loop() {
   if (steer != sentSteer && !steerWaitSince) steerWaitSince = loopUs;
   bool steerDue = steer != sentSteer && micros() - sentUs >= HID_MIN_GAP_US;
   if (wheelButtons != sentButtons || steerDue) {
-    if (Wheel.send(wheelButtons, steer)) {
+    if (Wheel.send(wheelButtons, (uint16_t)(steer + 32768))) {
       sentUs = micros();
       if (steerWaitSince) {
         maxSteerWaitUs = max(maxSteerWaitUs, sentUs - steerWaitSince);

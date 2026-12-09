@@ -13,7 +13,7 @@
 // github.com/Ultrawipf/OpenFFBoard: usb_hid_1ffb_desc.c / usb_hid_ffb_desc.h), which is known
 // to work with Windows' force-feedback driver; field layouts there match ffb.h's parsing.
 //
-// Input report 1: uint32 buttons, int16 X (-32767..32767).
+// Input report 1: uint32 buttons, uint16 X (0..65535, centre 32768; signed -32767..32767 before hub firmware 1.1).
 // Input report 2: PID state (paused, actuators enabled, safety switch, actuator power, playing).
 //
 // Volgas's link (2026-12-01): a vendor-defined collection with input report 0x30 and output report 0x31, 63 bytes
@@ -43,7 +43,7 @@ class WheelHID : public USBHIDDevice {
     hid.begin();
   }
 
-  bool send(uint32_t buttons, int16_t x) {
+  bool send(uint32_t buttons, uint16_t x) {   // x: 0..65535, centre 32768
     uint8_t r[6];
     memcpy(r, &buttons, 4);
     memcpy(r + 4, &x, 2);
@@ -102,8 +102,8 @@ class WheelHID : public USBHIDDevice {
     0x81, 0x02,               //     INPUT (Data,Var,Abs)
     0x05, 0x01,               //     USAGE_PAGE (Generic Desktop)
     0x09, 0x30,               //     USAGE (X)
-    0x16, 0x01, 0x80,         //     LOGICAL_MINIMUM (-32767)
-    0x26, 0xFF, 0x7F,         //     LOGICAL_MAXIMUM (32767)
+    0x15, 0x00,               //     LOGICAL_MINIMUM (0)       unsigned like commercial wheels: F1 read the old
+    0x27, 0xFF, 0xFF, 0x00, 0x00,  // LOGICAL_MAXIMUM (65535)  signed -32767..32767 as unsigned (2026-12-09)
     0x75, 0x10,               //     REPORT_SIZE (16)
     0x95, 0x01,               //     REPORT_COUNT (1)
     0x81, 0x02,               //     INPUT (Data,Var,Abs)

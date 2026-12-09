@@ -44,7 +44,8 @@ MIN_MAX_SPEED = 180   # the hub's lowest max wheel speed (below it: off)
 HUB_VID, HUB_PID = 0x303A, 0x1001
 ODESC_WARN_C, ODESC_HOT_C = 80.0, 95.0   # ODrive starts cutting the current at 100 degC (its FET thermistor default)
 MOTOR_WARN_C, MOTOR_HOT_C = 65.0, 80.0   # the motor's magnets can weaken for good above ~80 degC
-AXIS_FULL = 32767     # the steering axis at full lock (hub_s3 wheel_hid.h report 1: uint32 buttons, int16 X)
+AXIS_FULL = 32767     # the steering axis at full lock, from centre (hub_s3 wheel_hid.h report 1: uint32 buttons, X)
+UNSIGNED_AXIS_FW = 0x0101   # hub firmware 1.1 sends X as uint16 0..65535 (centre 32768); before, int16 (F1 misread it)
 AXIS_FRESH_S = 0.2    # a steering report older than this isn't used
 
 
@@ -76,7 +77,7 @@ class SteeringAxis:
                 while not self._stop.is_set():
                     r = dev.read(64, 100)
                     if r and r[0] == 1 and len(r) >= 7:
-                        self.sample = (time.monotonic(), struct.unpack("<h", bytes(r[5:7]))[0])
+                        self.sample = (time.monotonic(), struct.unpack("<H", bytes(r[5:7]))[0])   # raw
             except (OSError, IOError, ValueError):
                 self._stop.wait(1.0)
             finally:
@@ -98,6 +99,13 @@ def temp_level(fet_c, motor_c):
 
 class HubWheelbaseError(Exception):
     pass
+
+
+def axis_position(raw, hub_fw):
+    """The steering axis's raw 16-bit X as -AXIS_FULL..AXIS_FULL, from either hub firmware's format."""
+    if (hub_fw or 0) >= UNSIGNED_AXIS_FW:
+        return raw - 32768
+    return raw - 65536 if raw >= 32768 else raw
 
 
 def _pct(cnm):
@@ -255,7 +263,10 @@ class HubWheelbase:
             if axis is not None and time.monotonic() - axis[0] < AXIS_FRESH_S:
                 if axis[0] != self._last_axis_t:
                     self._last_axis_t = axis[0]
-                    return self._state(st, round(axis[1] / AXIS_FULL * 10000))
+                    hub = getattr(self._bridge, "hub_status", None)
+                    hub_fw = hub[1].get("hub_fw", 0) if hub else 0
+                    x = max(-AXIS_FULL, min(AXIS_FULL, axis_position(axis[1], hub_fw)))
+                    return self._state(st, round(x / AXIS_FULL * 10000))
             elif t != self._last_state_t:   # no steering reports (yet): the hub's status, ~20 a second
                 self._last_state_t = t
                 half = max(1, st["range"]) / 2
